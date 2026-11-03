@@ -366,6 +366,49 @@ static void TestSettingsActuallyChangePixels(void) {
     free(a); free(b);
 }
 
+/* A settings history must converge: change a slider, change it back, and the
+ * texture must return to its earlier bytes. This pins the reported cycle
+ * blotch 2 -> 5, strength 1 -> 2, blotch -> 2, strength -> 1. */
+static void TestSettingsHistoryConvergence(void) {
+    int w = 320, h = 200;
+    size_t bytes = (size_t)w * h * 4;
+    unsigned char *a = malloc(bytes);
+    unsigned char *d = malloc(bytes);
+    unsigned char *b = malloc(bytes);
+    SETTINGS s = PaperDefaultSettings();
+    CHECK(a && b && d, "alloc history buffers");
+    if (!a || !b || !d) { free(a); free(b); free(d); return; }
+
+    s.blotch = 2; s.intensity = 1;
+    CHECK(BuildPaperFull(a, w, h, 1.f, &s, NULL), "bake A");
+
+    s.blotch = 5; s.intensity = 2;
+    CHECK(BuildPaperFull(b, w, h, 1.f, &s, NULL), "bake B");
+
+    s.blotch = 2;
+    CHECK(BuildPaperFull(d, w, h, 1.f, &s, NULL), "bake C");
+    CHECK(memcmp(b, d, bytes) == 0,
+          "blotch back to 2 restores the strength-2 result");
+
+    s.intensity = 1;
+    CHECK(BuildPaperFull(d, w, h, 1.f, &s, NULL), "bake D");
+    CHECK(memcmp(a, d, bytes) == 0,
+          "strength back to 1 restores the original result");
+
+    /* Rapid slider travel is ordinary use: extremes must not leave residue in
+     * a later bake. */
+    s.blotch = 100; s.intensity = 40;
+    CHECK(BuildPaperFull(d, w, h, 1.f, &s, NULL), "bake extreme 1");
+    s.blotch = 0; s.intensity = 0;
+    CHECK(BuildPaperFull(d, w, h, 1.f, &s, NULL), "bake extreme 2");
+    s.blotch = 2; s.intensity = 1;
+    CHECK(BuildPaperFull(b, w, h, 1.f, &s, NULL), "bake after extremes");
+    CHECK(memcmp(a, b, bytes) == 0,
+          "extreme slider travel leaves no residue");
+
+    free(a); free(b); free(d);
+}
+
 /* Strength sliders must scale VISIBILITY, never repaint the pattern.  The
  * light/dark structure belongs to the grain field alone; fibre and blotch are
  * pure alpha overlays.  The property that matters: the UN-premultiplied
@@ -833,6 +876,7 @@ int main(int argc, char **argv) {
     TestTextureIsActuallyVisible();
     TestSettingsArePerceptible();
     TestSettingsActuallyChangePixels();
+    TestSettingsHistoryConvergence();
     TestCancellation();
     TestGrainZeroBakes();
     TestTextureIsScaleInvariant();

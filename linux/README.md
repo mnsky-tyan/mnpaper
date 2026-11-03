@@ -316,7 +316,10 @@ editing a protocol `.xml`, run `make regen` to re-scan it.
 The first is the core suite: defaults, clamping, `--set` grammar,
 determinism, premultiplied-alpha validity, odd sizes, cancellation, e-ink
 normalization, the one-shot panelgap migration, and the config-file round
-trip. It also pins that the texture is actually visible: median and p99
+trip. It also pins settings-history convergence: the reported cycle blotch
+2 -> 5, strength 1 -> 2, blotch -> 2, strength -> 1 must return to the
+starting pixels, and passing through the slider extremes must leave no
+residue. It also pins that the texture is actually visible: median and p99
 alpha floors at the default and maximum strengths, and every texture control
 moving the composited picture over light, mid and dark backgrounds, so an
 invisible veil fails on its own instead of hiding behind a one-pixel
