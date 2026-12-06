@@ -88,10 +88,10 @@
  * texture at all - same cap and same policy as mnPaper.c's MAX_MON. */
 #define MAX_MON 16
 
-/* Which half of an output's buffer set its surface currently shows. */
+/* Which buffer of an output's set its surface currently shows. */
 #define HALF_NONE  0        /* nothing attached yet */
-#define HALF_TEX   1        /* the texture half */
-#define HALF_CLEAR 2        /* the transparent half */
+#define HALF_TEX   1        /* one of the texture buffers (attached_slot) */
+#define HALF_CLEAR 2        /* the transparent buffer */
 
 /* One --set batch bound, shared by the fresh-start path and the client
  * request builder, so the same command line behaves the same whether or not
@@ -545,16 +545,16 @@ static int ShmFdFor(size_t bytes) {
 
 /* ---------------------------------- outputs ------------------------------- */
 
-/* One retired buffer set (texture + transparent halves over one mapping).
- * Freed only after the compositor released BOTH halves and a frame callback
- * proved it: that is the earliest moment unmapping is safe. */
+/* One retired buffer set (two texture buffers + transparent buffer over one
+ * mapping).  Freed only after the compositor released ALL three buffers and a
+ * frame callback proved it: that is the earliest moment unmapping is safe. */
 struct RETIRED {
-    struct wl_buffer *buf, *hbuf;
+    struct wl_buffer *tex[2], *hbuf;
     struct wl_shm_pool *pool;
     int fd;
     void *data;
     size_t bytes;
-    int rel_buf, rel_hbuf;
+    int rel_tex[2], rel_hbuf;
 };
 
 struct OUT {
@@ -572,28 +572,31 @@ struct OUT {
     int bscale;                         /* buffer scale the set was built for */
     int w, h;                           /* buffer pixels = BufferGeometry result */
     int configured;
-    /* Layer-shell mapping state.  attached = which half the surface
+    /* Layer-shell mapping state.  attached = which buffer the surface
      * currently shows (HALF_NONE until the first attach).  The surface
      * itself is NEVER unmapped: KWin sends no further configure for an
      * unmapped layer surface, so a remap would never be licensed (this cost
-     * two live sessions to find).  Hiding is a swap to the transparent half,
-     * which keeps the surface mapped. */
+     * two live sessions to find).  Hiding is a swap to the transparent
+     * buffer, which keeps the surface mapped. */
     int attached;
-    int baked_gen;                      /* generation the texture half holds, 0 = none */
-    /* Buffer state: ONE shm pool holding TWO buffers over ONE mapping -
-     * [ texture | transparent ].  Hiding never unmaps the surface: KWin
-     * sends no new configure for an unmapped layer surface, so a remap
-     * would never be licensed again (that failure mode cost two live
-     * sessions).  Hide/show is therefore a pure buffer swap: the texture
-     * stays in the mapping, so re-showing costs zero bakes. */
+    int attached_slot;                  /* 0 or 1 when attached == HALF_TEX, else -1 */
+    int active_tex;                     /* most recently baked slot (0/1), or -1 */
+    int baked_gen;                      /* generation in active_tex, 0 = none */
+    /* Buffer state: ONE shm pool holding THREE buffers over ONE mapping -
+     * [ tex0 | tex1 | transparent ].  Two texture buffers let PresentBake
+     * write a new bake into the idle slot and swap atomically while the
+     * compositor still holds the previous texture buffer (Wayland allows a
+     * compositor to hold the currently committed buffer until replaced).
+     * Hiding never unmaps the surface: hide/show is a pure buffer swap and
+     * re-showing costs zero bakes. */
     int fd;
-    void *data;                         /* mapping: texture half, then transparent half */
-    size_t map_bytes;                   /* both halves together        */
+    void *data;                         /* mapping: tex0, tex1, then transparent */
+    size_t map_bytes;                   /* all three buffers together  */
     struct wl_shm_pool *pool;
-    struct wl_buffer *buf;              /* texture  */
-    struct wl_buffer *hbuf;             /* transparent */
-    int buf_pending, hbuf_pending;      /* commits the compositor still owns:
-                                         * a half may be handed out again only
+    struct wl_buffer *tex[2];           /* double-buffered texture     */
+    struct wl_buffer *hbuf;             /* transparent                 */
+    int tex_pending[2], hbuf_pending;   /* commits the compositor still owns:
+                                         * a buffer may be handed out again only
                                          * when its count is back to zero */
     struct wl_callback *frame_cb;       /* the one frame callback in flight,
                                          * or NULL.  Its listener data is this
@@ -617,8 +620,9 @@ static void FlushRetired(struct OUT *o) {
     int i, k = 0;
     for (i = 0; i < o->nretired; i++) {
         struct RETIRED *r = &o->retired[i];
-        if (r->rel_buf && r->rel_hbuf) {
-            wl_buffer_destroy(r->buf);
+        if (r->rel_tex[0] && r->rel_tex[1] && r->rel_hbuf) {
+            wl_buffer_destroy(r->tex[0]);
+            wl_buffer_destroy(r->tex[1]);
             wl_buffer_destroy(r->hbuf);
             wl_shm_pool_destroy(r->pool);
             /* our own fd: libwayland closed the dup it forwarded, not this one */
@@ -642,11 +646,12 @@ static void FlushRetired(struct OUT *o) {
  * page it reads is a use-after-free in the compositor, not in us.
  * Returns 0 when the set could not be tracked: its buffers keep this OUT as
  * listener data, so the caller must then keep the OUT alive. */
-static int RetireSet(struct OUT *o, struct wl_buffer *buf, struct wl_buffer *hbuf,
-                     struct wl_shm_pool *pool, int fd, void *data, size_t bytes,
-                     int rel_buf, int rel_hbuf) {
+static int RetireSet(struct OUT *o, struct wl_buffer * const tex[2],
+                     struct wl_buffer *hbuf, struct wl_shm_pool *pool,
+                     int fd, void *data, size_t bytes,
+                     const int rel_tex[2], int rel_hbuf) {
     struct RETIRED *r;
-    if (!buf) {
+    if (!tex[0]) {
         if (fd >= 0) close(fd);
         return 1;
     }
@@ -656,9 +661,10 @@ static int RetireSet(struct OUT *o, struct wl_buffer *buf, struct wl_buffer *hbu
         return 0;
     }
     r = &o->retired[o->nretired++];
-    r->buf = buf; r->hbuf = hbuf; r->pool = pool; r->fd = fd;
-    r->data = data; r->bytes = bytes;
-    r->rel_buf = rel_buf; r->rel_hbuf = rel_hbuf;
+    r->tex[0] = tex[0]; r->tex[1] = tex[1]; r->hbuf = hbuf;
+    r->pool = pool; r->fd = fd; r->data = data; r->bytes = bytes;
+    r->rel_tex[0] = rel_tex[0]; r->rel_tex[1] = rel_tex[1];
+    r->rel_hbuf = rel_hbuf;
     return 1;
 }
 
@@ -666,23 +672,27 @@ static const struct wl_callback_listener CbListener;
 
 /* Hand the current buffer set to the retired list and empty the slot: the
  * one move every set replacement (resize, surface rebuild, teardown) uses.
- * A half the compositor still owns waits for its release before the mapping
+ * A buffer the compositor still owns waits for its release before the mapping
  * can be unmapped; when the set cannot be tracked (retired slots
  * exhausted), its proxies are destroyed but the mapping is never freed with
  * the compositor possibly still reading it. */
 static void RetireCurrentSet(struct OUT *o) {
+    int rel_tex[2];
+    rel_tex[0] = o->tex_pending[0] ? 0 : 1;
+    rel_tex[1] = o->tex_pending[1] ? 0 : 1;
     FlushRetired(o);
-    if (!RetireSet(o, o->buf, o->hbuf, o->pool, o->fd, o->data, o->map_bytes,
-                   o->buf_pending ? 0 : 1, o->hbuf_pending ? 0 : 1)) {
-        if (o->buf) wl_buffer_destroy(o->buf);
+    if (!RetireSet(o, o->tex, o->hbuf, o->pool, o->fd, o->data, o->map_bytes,
+                   rel_tex, o->hbuf_pending ? 0 : 1)) {
+        if (o->tex[0]) wl_buffer_destroy(o->tex[0]);
+        if (o->tex[1]) wl_buffer_destroy(o->tex[1]);
         if (o->hbuf) wl_buffer_destroy(o->hbuf);
         if (o->pool) wl_shm_pool_destroy(o->pool);
     }
-    o->buf = o->hbuf = NULL;
+    o->tex[0] = o->tex[1] = o->hbuf = NULL;
     o->pool = NULL;
     o->data = NULL;
     o->fd = -1;
-    o->buf_pending = o->hbuf_pending = 0;
+    o->tex_pending[0] = o->tex_pending[1] = o->hbuf_pending = 0;
 }
 
 /* A retired set is freed only once the compositor proved it no longer scans
@@ -717,18 +727,22 @@ static const struct wl_buffer_listener BufferListener = { BufferRelease };
 static void BufferRelease(void *data, struct wl_buffer *buf) {
     struct OUT *o = data;
     int i;
-    if (buf == o->buf) {
-        if (o->buf_pending > 0) o->buf_pending--;
+    if (buf == o->tex[0]) {
+        if (o->tex_pending[0] > 0) o->tex_pending[0]--;
+        if (o->baked_gen != g_settings_gen) QueueBake(o);
+    } else if (buf == o->tex[1]) {
+        if (o->tex_pending[1] > 0) o->tex_pending[1]--;
         if (o->baked_gen != g_settings_gen) QueueBake(o);
     } else if (buf == o->hbuf) {
         if (o->hbuf_pending > 0) o->hbuf_pending--;
     } else {
         for (i = 0; i < o->nretired; i++) {
-            if (o->retired[i].buf == buf) { o->retired[i].rel_buf = 1; break; }
-            if (o->retired[i].hbuf == buf) { o->retired[i].rel_hbuf = 1; break; }
+            if (o->retired[i].tex[0] == buf) { o->retired[i].rel_tex[0] = 1; break; }
+            if (o->retired[i].tex[1] == buf) { o->retired[i].rel_tex[1] = 1; break; }
+            if (o->retired[i].hbuf   == buf) { o->retired[i].rel_hbuf   = 1; break; }
         }
     }
-    /* the half that came back may be the one master wants right now */
+    /* the buffer that came back may be the one master wants right now */
     AttachCurrentBuffer(o);
     /* A torn-down output has no surface left to deliver the frame callback
      * that normally proves a frame elapsed, so its release events are the
@@ -798,7 +812,7 @@ static void BufferGeometry(struct OUT *o, int lw, int lh, int scale,
  * nothing about the paper's geometry then depends on state left over from an
  * earlier commit. */
 static void ApplySurfaceScale(struct OUT *o) {
-    if (!o->buf) return;
+    if (!o->tex[0]) return;
     if (UseFractionalScale(o)) {
         if (!o->vp) {              /* surviving integer set: state its scale */
             if (g_comp_version >= 3)
@@ -829,70 +843,84 @@ static void BufferResize(struct OUT *o, int lw, int lh, int scale) {
     int bscale, bw, bh;
     void *data;
     struct wl_shm_pool *pool;
-    struct wl_buffer *buf, *hbuf;
+    struct wl_buffer *tex0, *tex1, *hbuf;
 
     BufferGeometry(o, lw, lh, scale, &bscale, &bw, &bh);
 
-    if (o->buf && o->hbuf && o->lw == lw && o->lh == lh &&
+    if (o->tex[0] && o->tex[1] && o->hbuf && o->lw == lw && o->lh == lh &&
         o->bscale == bscale && o->w == bw && o->h == bh) return;
 
     bytes = (size_t)bw * bh * 4;
-    fd = ShmFdFor(bytes * 2);
+    fd = ShmFdFor(bytes * 3);
     if (fd < 0) {
         L("output %d: shm allocation for %dx%d failed - output left untextured",
           o->idx, bw, bh);
         return;
     }
-    data = mmap(NULL, bytes * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    data = mmap(NULL, bytes * 3, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) {
         close(fd);
         L("output %d: mmap failed - output left untextured", o->idx);
         return;
     }
-    memset((char *)data + bytes, 0, bytes);   /* the transparent half */
-    pool = wl_shm_create_pool(g_shm, fd, (int32_t)(bytes * 2));
-    buf  = wl_shm_pool_create_buffer(pool, 0, bw, bh,
+    memset((char *)data + bytes * 2, 0, bytes);   /* the transparent buffer */
+    pool = wl_shm_create_pool(g_shm, fd, (int32_t)(bytes * 3));
+    tex0 = wl_shm_pool_create_buffer(pool, 0, bw, bh,
                                      bw * 4, WL_SHM_FORMAT_ARGB8888);
-    hbuf = wl_shm_pool_create_buffer(pool, (int32_t)bytes, bw, bh,
+    tex1 = wl_shm_pool_create_buffer(pool, (int32_t)bytes, bw, bh,
                                      bw * 4, WL_SHM_FORMAT_ARGB8888);
-    wl_buffer_add_listener(buf, &BufferListener, o);
+    hbuf = wl_shm_pool_create_buffer(pool, (int32_t)(bytes * 2), bw, bh,
+                                     bw * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_buffer_add_listener(tex0, &BufferListener, o);
+    wl_buffer_add_listener(tex1, &BufferListener, o);
     wl_buffer_add_listener(hbuf, &BufferListener, o);
-    /* the whole old set (both halves share one mapping) is retired together */
+    /* the whole old set (all three buffers share one mapping) is retired together */
     RetireCurrentSet(o);
     RetireSweep(o);             /* live surface: free it, or arm a callback */
     o->fd = fd;
     o->data = data;
-    o->map_bytes = bytes * 2;
-    o->pool = pool; o->buf = buf; o->hbuf = hbuf;
-    o->buf_pending = o->hbuf_pending = 0;   /* new buffers: never busy */
-    o->attached = HALF_NONE;                /* the old half is retired */
+    o->map_bytes = bytes * 3;
+    o->pool = pool; o->tex[0] = tex0; o->tex[1] = tex1; o->hbuf = hbuf;
+    o->tex_pending[0] = o->tex_pending[1] = o->hbuf_pending = 0;
+    o->attached = HALF_NONE;                /* the old buffer is retired */
+    o->attached_slot = -1;
+    o->active_tex = -1;                     /* neither texture buffer holds a bake yet */
     o->lw = lw; o->lh = lh;
     o->w = bw; o->h = bh; o->bscale = bscale;
-    o->baked_gen = 0;                   /* a fresh texture half holds nothing */
+    o->baked_gen = 0;
 
     if (UseFractionalScale(o) && !o->vp)
         o->vp = wp_viewporter_get_viewport(g_vp, o->sfc);
     ApplySurfaceScale(o);
 }
 
-/* Make the surface show the half master asks for, right now.  The surface
+/* Make the surface show the buffer master asks for, right now.  The surface
  * stays MAPPED in both cases (see the buffer-state comment).
  *
- * A half the compositor still owns may not be handed out again: the
+ * When no texture has been baked yet for this buffer set (active_tex < 0),
+ * keep the surface mapped with the transparent buffer instead of attaching an
+ * empty texture buffer: a compositor that holds the currently committed
+ * buffer until replaced would keep it pending and park the initial bake.
+ *
+ * A buffer the compositor still owns may not be handed out again: the
  * protocol allows reuse only after wl_buffer.release.  The swap therefore
- * waits for that event, which retries it.  A half that is already attached
+ * waits for that event, which retries it.  A buffer that is already attached
  * is left alone: attaching it again would be a second commit of a buffer
  * the compositor may still be reading. */
 static void AttachCurrentBuffer(struct OUT *o) {
-    int want = g_s.master ? HALF_TEX : HALF_CLEAR;
+    int want, want_slot = -1;
     struct wl_buffer *buf;
     int *pending;
-    if (!o->buf || !o->configured) return;
-    if (o->attached == want) return;          /* already showing it */
-    buf = want == HALF_TEX ? o->buf : o->hbuf;
-    pending = want == HALF_TEX ? &o->buf_pending : &o->hbuf_pending;
+    if (!o->tex[0] || !o->configured) return;
+    want = (g_s.master && o->active_tex >= 0) ? HALF_TEX : HALF_CLEAR;
+    if (want == HALF_TEX) want_slot = o->active_tex;
+    if (o->attached == want && (want != HALF_TEX || o->attached_slot == want_slot))
+        return;                               /* already showing it */
+    buf = want == HALF_TEX ? o->tex[want_slot] : o->hbuf;
+    pending = want == HALF_TEX ? &o->tex_pending[want_slot] : &o->hbuf_pending;
     if (*pending > 0) return;                 /* still owned: retry on release */
     o->attached = want;
+    o->attached_slot = want_slot;
     (*pending)++;
     ApplySurfaceScale(o);          /* the mapping travels with the buffer */
     wl_surface_attach(o->sfc, buf, 0, 0);
@@ -906,14 +934,23 @@ static void AttachCurrentBuffer(struct OUT *o) {
 /* Queue one bake for this output's current buffer geometry (deduped). */
 static void QueueBake(struct OUT *o) {
     /* Neither visible nor master is required: a bake landing while hidden
-     * fills the texture half without attaching it, so the next show is
+     * fills a texture buffer without attaching it, so the next show is
      * instant.  Requiring master here made the "armed while hidden" promise
      * false - hidden outputs simply never baked. */
-    if (!o->buf || !o->configured) return;
+    if (!o->tex[0] || !o->configured) return;
     if (o->baked_gen == g_settings_gen) return;   /* this exact paper is ready */
     pthread_mutex_lock(&g_wlock);
-    if (g_job[o->idx].used || g_baking[o->idx] == g_settings_gen) {
-        pthread_mutex_unlock(&g_wlock);   /* already queued, or in flight */
+    if (g_job[o->idx].used) {
+        g_job[o->idx].w = o->w;
+        g_job[o->idx].h = o->h;
+        g_job[o->idx].gen = g_settings_gen;
+        g_job[o->idx].fs = SurfaceFs(o);
+        g_job[o->idx].s = g_s;
+        pthread_mutex_unlock(&g_wlock);
+        return;
+    }
+    if (g_baking[o->idx] == g_settings_gen) {
+        pthread_mutex_unlock(&g_wlock);   /* already in flight */
         return;
     }
     g_job[o->idx].used = 1;
@@ -928,19 +965,19 @@ static void QueueBake(struct OUT *o) {
 }
 
 /* Resize this output's set for the given surface-local size, then present
- * the wanted half and queue a bake.  Every listener that rebuilds a set
+ * the wanted buffer and queue a bake.  Every listener that rebuilds a set
  * shares this tail: a rebuilt set must never be left unattached, because an
  * unmapped layer surface gets no further configure.  When the allocation
  * fails nothing changes - the surviving set (or none) stays as it was. */
 static void RescaleAndPresent(struct OUT *o, int lw, int lh) {
     BufferResize(o, lw, lh, o->scale);
-    if (!o->buf) return;
+    if (!o->tex[0]) return;
     AttachCurrentBuffer(o);
     QueueBake(o);
 }
 
 /* Frame callback: the frame that used the previous buffer set is on screen,
- * which (with both release events) is the earliest safe moment to free. */
+ * which (with all release events) is the earliest safe moment to free. */
 static void FrameDone(void *data, struct wl_callback *cb, uint32_t t) {
     struct OUT *o = data;
     (void)t;
@@ -951,38 +988,37 @@ static void FrameDone(void *data, struct wl_callback *cb, uint32_t t) {
 
 static const struct wl_callback_listener CbListener = { FrameDone };
 
-/* Copy a finished bake into the texture half and, when that half is the
- * visible one, hand it to the compositor.  A hidden output gets its texture
+/* Copy a finished bake into an idle texture buffer and, when master asks
+ * for it, hand it to the compositor.  A hidden output gets its texture
  * armed so the next show costs nothing. */
 static void PresentBake(struct OUT *o, const unsigned char *px) {
-    /* The copy is safe whenever the previous commit that handed this buffer
-     * out has come back released; if it has not, the compositor may still be
-     * scanning it, so the bake waits for the release event.  One frame of
-     * latency, never a torn or stolen buffer. */
-    if (o->buf_pending > 0) {
-        L("output %d: texture half still in use by the compositor - "
-          "bake parked until its release arrives", o->idx);
+    size_t bytes = (size_t)o->w * o->h * 4;
+    int slot = -1, i;
+    /* Pick a texture buffer whose pending count is zero.  A compositor that
+     * holds the currently committed buffer until replaced keeps active_tex
+     * pending while the alternate slot is free for the new bake. */
+    for (i = 0; i < 2; i++) {
+        int cand = (o->active_tex == 0) ? (1 - i) : i;
+        if (o->tex_pending[cand] == 0) { slot = cand; break; }
+    }
+    if (slot < 0) {
+        L("output %d: texture buffers still in use by the compositor - "
+          "bake parked until a release arrives", o->idx);
         return;                          /* caller re-queues on release */
     }
-    memcpy(o->data, px, (size_t)o->w * o->h * 4);
+    memcpy((char *)o->data + (size_t)slot * bytes, px, bytes);
+    o->active_tex = slot;
     o->baked_gen = g_settings_gen;
     /* The stamp consumes the generation: QueueBake will never re-bake this
      * paper.  So if master wants the texture on screen, THIS is the last
-     * chance to hand it over - a bake that lands in the window where a
-     * resize or toggle left `attached` behind would otherwise sit in the
-     * half uncommitted, the screen frozen on the previous frame, and every
-     * later settings change a no-op ("this exact paper is ready") until the
-     * user cycles Show paper twice.  Claim the half here and let the single
-     * commit below hand it over: attaching it twice would owe two releases
-     * for one buffer and park every later bake. */
-    if (g_s.master) o->attached = HALF_TEX;
-    /* Only a commit hands the buffer to the compositor, so only a commit can
-     * owe a release.  Clearing the token while hidden would wait forever for
-     * an event that never comes and wedge every later bake. */
-    if (o->attached == HALF_TEX) {
-        o->buf_pending++;                /* until the compositor returns it */
+     * chance to hand it over - claim the buffer here and let the single
+     * commit below hand it over (attaching twice would owe two releases). */
+    if (g_s.master) {
+        o->attached = HALF_TEX;
+        o->attached_slot = slot;
+        o->tex_pending[slot]++;          /* until the compositor returns it */
         ApplySurfaceScale(o);          /* the mapping travels with the buffer */
-        wl_surface_attach(o->sfc, o->buf, 0, 0);
+        wl_surface_attach(o->sfc, o->tex[slot], 0, 0);
         if (g_comp_version >= 4)
             wl_surface_damage_buffer(o->sfc, 0, 0, o->w, o->h);
         else
@@ -1045,7 +1081,7 @@ static void FracPreferred(void *data, struct wp_fractional_scale_v1 *fs,
     o->fs120 = (int)scale;
     L("output %d: fractional scale %u/120 (%u%%) - paper at device pixels",
       o->idx, scale, scale * 100 / 120);
-    if (!o->configured || !o->buf) return;
+    if (!o->configured || !o->tex[0]) return;
     RescaleAndPresent(o, o->lw, o->lh);
 }
 
@@ -1088,6 +1124,8 @@ static void LayerClosed(void *data, struct zwlr_layer_surface_v1 *ls) {
     L("output %d: layer surface closed by compositor, rebuilding", o->idx);
     o->configured = 0;
     o->attached = HALF_NONE;
+    o->attached_slot = -1;
+    o->active_tex = -1;
     o->baked_gen = 0;
     CancelFrame(o);              /* the destroyed surface never delivers done */
     RetireCurrentSet(o);         /* commits on the dead surface are retired
@@ -1127,7 +1165,7 @@ static void OutputDone(void *data, struct wl_output *wl) {
      * The swap leaves the surface with nothing attached, so re-attach the
      * wanted half right away - a release of the retired old buffer is not
      * guaranteed to arrive (the surface stops being presented, not replaced). */
-    if (o->configured && o->buf)
+    if (o->configured && o->tex[0])
         RescaleAndPresent(o, o->lw, o->lh);
 }
 
@@ -1168,12 +1206,14 @@ static void OutTeardown(struct OUT *o) {
     CancelFrame(o);
     if (o->wl) wl_output_destroy(o->wl);
     /* the current set joins the retired list and is freed only once the
-     * compositor released both halves (never unmap memory a live compositor
-     * reads).  The OUT itself must outlive those releases: the buffers'
-     * listener data points here. */
+     * compositor released all three buffers (never unmap memory a live
+     * compositor reads).  The OUT itself must outlive those releases: the
+     * buffers' listener data points here. */
     RetireCurrentSet(o);
     o->configured = 0;
     o->attached = HALF_NONE;
+    o->attached_slot = -1;
+    o->active_tex = -1;
     o->baked_gen = 0;
     pthread_mutex_lock(&g_wlock);
     memset(&g_job[o->idx], 0, sizeof g_job[o->idx]);
@@ -1245,6 +1285,8 @@ static void OutCreate(struct wl_output *wl, uint32_t name) {
     o->wl = wl;
     o->global_name = name;
     o->fd = -1;
+    o->attached_slot = -1;
+    o->active_tex = -1;
     o->scale = o->bscale = 1;
     g_ov[slot] = o;
     if (slot >= g_nov) g_nov = slot + 1;
@@ -1306,7 +1348,7 @@ static void RepaintAll(void) {
     int i;
     for (i = 0; i < MAX_MON; i++) {
         struct OUT *o = g_ov[i];
-        if (!o || !o->configured || !o->buf) continue;
+        if (!o || !o->configured || !o->tex[0]) continue;
         /* tbmode may have moved the surface off (or onto) the panel; the
          * zone only takes effect in a commit, and AttachCurrentBuffer alone
          * would return early when the wanted half is already showing. */
@@ -1828,12 +1870,14 @@ static void WorkerResultsReady(void) {
         r = g_results[--g_nresults];
         pthread_mutex_unlock(&g_wlock);
         o = (r.idx >= 0 && r.idx < MAX_MON) ? g_ov[r.idx] : NULL;
-        if (o && o->configured && o->buf && r.gen == g_settings_gen &&
+        if (o && o->configured && o->tex[0] && r.gen == g_settings_gen &&
             r.w == o->w && r.h == o->h && r.fs == SurfaceFs(o)) {
             stale = 0;
             PresentBake(o, r.px);
             L("output %d: baked %dx%d in %.0f ms%s", r.idx, r.w, r.h,
-              r.build_ms, o->attached == HALF_TEX ? "" : " (hidden, armed)");
+              r.build_ms,
+              o->baked_gen != g_settings_gen ? " (parked)" :
+              o->attached == HALF_TEX ? "" : " (hidden, armed)");
         }
         if (r.idx >= 0 && r.idx < MAX_MON)
             BakeIdle(r.idx, r.gen);
