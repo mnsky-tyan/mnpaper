@@ -610,16 +610,8 @@ static int SniGetMenuPath(sd_bus *b, const char *path, const char *iface,
     return sd_bus_message_append(m, "o", "/StatusNotifierItem");
 }
 
-static int SniGetIconPixmap(sd_bus *b, const char *path, const char *iface,
-                            const char *prop, sd_bus_message *m, void *ud,
-                            sd_bus_error *err) {
+static int AppendIconPixmaps(sd_bus_message *m) {
     int r;
-    (void)b; (void)path; (void)iface; (void)prop; (void)ud; (void)err;
-
-    /* IconPixmap is a(iiay): an ARRAY of (w, h, bytes) icons - every size
-     * we bake, so the shell can pick one at its own device scale instead of
-     * upscaling.  sd-bus enforces the container walk against the signature,
-     * so the containers must follow the type exactly. */
     unsigned u;
     r = sd_bus_message_open_container(m, SD_BUS_TYPE_ARRAY, "(iiay)");
     if (r < 0) return r;
@@ -629,12 +621,22 @@ static int SniGetIconPixmap(sd_bus *b, const char *path, const char *iface,
         r = sd_bus_message_append(m, "ii", ICON_SIZES[u].w, ICON_SIZES[u].w);
         if (r < 0) return r;
         r = sd_bus_message_append_array(m, 'y', ICON_SIZES[u].argb,
-                (size_t)ICON_SIZES[u].w * ICON_SIZES[u].w * 4);
+                (size_t)ICON_SIZES[u].w * (size_t)ICON_SIZES[u].w * 4u);
         if (r < 0) return r;
         r = sd_bus_message_close_container(m);
         if (r < 0) return r;
     }
     return sd_bus_message_close_container(m);
+}
+
+static int SniGetIconPixmap(sd_bus *b, const char *path, const char *iface,
+                            const char *prop, sd_bus_message *m, void *ud,
+                            sd_bus_error *err) {
+    (void)b; (void)path; (void)iface; (void)prop; (void)ud; (void)err;
+    /* IconPixmap is a(iiay): an ARRAY of (w, h, bytes) icons - every size
+     * we bake, so the shell can pick one at its own device scale instead of
+     * upscaling. */
+    return AppendIconPixmaps(m);
 }
 
 static int SniGetBool(sd_bus *b, const char *path, const char *iface,
@@ -668,25 +670,11 @@ static int SniGetToolTip(sd_bus *b, const char *path, const char *iface,
     (void)b; (void)path; (void)iface; (void)prop; (void)ud; (void)err;
 
     /* ToolTip is (s a(iiay) s s): the pixmap array, same sizes as above. */
-    unsigned u;
     r = sd_bus_message_open_container(m, 'r', "sa(iiay)ss");
     if (r < 0) return r;
     r = sd_bus_message_append(m, "s", "");
     if (r < 0) return r;
-    r = sd_bus_message_open_container(m, SD_BUS_TYPE_ARRAY, "(iiay)");
-    if (r < 0) return r;
-    for (u = 0; u < ICON_SIZES_N; u++) {
-        r = sd_bus_message_open_container(m, SD_BUS_TYPE_STRUCT, "iiay");
-        if (r < 0) return r;
-        r = sd_bus_message_append(m, "ii", ICON_SIZES[u].w, ICON_SIZES[u].w);
-        if (r < 0) return r;
-        r = sd_bus_message_append_array(m, 'y', ICON_SIZES[u].argb,
-                (size_t)ICON_SIZES[u].w * ICON_SIZES[u].w * 4);
-        if (r < 0) return r;
-        r = sd_bus_message_close_container(m);
-        if (r < 0) return r;
-    }
-    r = sd_bus_message_close_container(m);
+    r = AppendIconPixmaps(m);
     if (r < 0) return r;
     r = sd_bus_message_append(m, "ss", "mnPaper",
                               cb->query_master()
@@ -719,7 +707,7 @@ static int SniScroll(sd_bus_message *msg, void *ud, sd_bus_error *err) {
         return sd_bus_error_setf(err, SD_BUS_ERROR_INVALID_ARGS,
                                  "malformed Scroll body");
     /* Scroll up/down steps through the strength presets, like a volume icon. */
-    {
+    if (delta != 0) {
         int i = StrengthIndex(), v;
         if (i < 0) i = 2;
         i += delta < 0 ? -1 : 1;
@@ -983,9 +971,12 @@ void tray_state_changed(void) {
                 int row, cur, step;
                 const char *name;
                 void (*set)(int);
-                if (!RadioRow(id, &row, &cur, &step, &name, &set) || cur < 0)
+                if (!RadioRow(id, &row, &cur, &step, &name, &set))
                     continue;
-                r = AppendToggle(sig, id, cur == row);
+                /* Emit toggle-state=0 for every row when cur < 0 (custom value
+                 * matching no preset) so previously checked rows clear in
+                 * cached DBusMenu hosts. */
+                r = AppendToggle(sig, id, cur >= 0 && cur == row);
             }
         }
         if (r >= 0) r = sd_bus_message_close_container(sig);

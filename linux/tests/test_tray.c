@@ -1177,9 +1177,25 @@ int main(void) {
     CHECK(n_intensity == 4,
           "scroll: at the bottom preset no further callback fires");
     st_intensity = 37;                                  /* a hand-set value */
+    call_tray(dest, "Scroll", 0, out, sizeof out);
+    CHECK(n_intensity == 4 && st_intensity == 37,
+          "scroll: delta 0 is a no-op");
     call_tray(dest, "Scroll", 1, out, sizeof out);
     CHECK(n_intensity == 5 && st_intensity == 40,
           "scroll: a custom value snaps into the ladder, then steps");
+
+    /* Custom non-preset value must push toggle-state=0 for every row of its
+     * submenu so previously checked rows clear in cached DBusMenu hosts. */
+    reset_counters();
+    n_pushed = 0;
+    got_items = 0;
+    st_fibre = 37;
+    tray_state_changed();
+    wait_signals(5000);
+    CHECK(pushed_state(ID_FIBRE_FIRST + 4) == 0,
+          "push: custom Fibre value clears previously checked row");
+    CHECK(pushed_state(ID_FIBRE_FIRST) == 0 && pushed_state(ID_FIBRE_FIRST + 9) == 0,
+          "push: custom Fibre value sends unchecked for submenu rows");
 
 done:
     kill(bus_pid, SIGTERM);
