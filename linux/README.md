@@ -238,7 +238,7 @@ it diffs cleanly and survives partial edits.
   (idempotent), and read back at load as the source of truth.
 - **`wl_shm` + ARGB8888** is premultiplied BGRA in memory: byte-for-byte the
   format the Windows build paints into its top-down DIBs. That is why the
-  generator (`linux/paper_core.h`) is shared with `mnPaper.c` and only the
+  generator (`paper_core.h` at the repo root) is shared with `mnPaper.c` and the macOS port, and only the
   scale it is sampled at differs: this port passes the buffer/logical ratio so
   the texture is fixed to the surface, while Windows bakes its own pixels at 1.
 - **Three buffers, one mapping.** Each output has a shm pool holding two

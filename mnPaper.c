@@ -117,36 +117,16 @@
 #define UPDATE_MAX_BYTES (8u * 1024u * 1024u)
 #define FEED_MAX_BYTES 4096   /* the feed is a tiny text file; anything bigger is refused */
 
-#define MODE_PAPER 0
-#define MODE_EINK  1
+#define SetKeyValue    PaperSetKeyValueA
+#define BuildPaperFull PaperBuildPaperFullCore
+#include "paper_core.h"
+#undef SetKeyValue
+#undef BuildPaperFull
 
 #define HOTKEY_MASTER 1
 #define HOTKEY_EINK   2
 
 /* ------------------------------------------------------------ settings --- */
-
-typedef struct {
-    int master;
-    int mode;
-    int intensity;
-    int warmth;
-    int grain;
-    int fibre;
-    int blotch;
-    int shades;
-    int contrast;
-    int dither;
-    int autostart;
-    int share;     /* 1 = the texture is visible in screenshots / screen shares */
-    int tbmode;    /* how the veil meets a revealed taskbar:
-                    *   0 = not cover - the bar is raised above the veil, so
-                    *                   the shell bar shows crisp (default)
-                    *   1 = cover     - the paper texture covers the bar */
-    int autoupd;   /* 1 = look for a new version about once a day (never auto-install) */
-} SETTINGS;
-
-#define TB_NOT_COVER 0  /* raise the bar above the veil: do not cover the taskbar */
-#define TB_COVER     1  /* leave the bar under the veil: the paper covers the taskbar */
 
 static LONG WINAPI CrashDump(EXCEPTION_POINTERS *ep);
 
@@ -210,28 +190,6 @@ static void L(const char *fmt, ...) {
         fprintf(g_log, "\n");
         fflush(g_log);
         va_end(ap);
-    }
-}
-
-/* One row per clamped field, bounds next to the field they bound: three
- * parallel arrays make a field added to one of them and forgotten in the
- * others an out-of-bounds read on every clamp, while a row cannot be half
- * written. The bound follows the table, so there is no hand-written count to
- * bump. Same shape as the g_bprops table below. */
-static void ClampSettingsOf(SETTINGS *s) {
-    struct { int *v; int lo, hi; } f[] = {
-        { &s->master,    0,   1 }, { &s->mode,      0,   1 },
-        { &s->intensity, 0,  40 }, { &s->warmth,    0, 100 },
-        { &s->grain,     2,  12 }, { &s->fibre,     0, 100 },
-        { &s->blotch,    0, 100 }, { &s->shades,    2,  16 },
-        { &s->contrast,  0, 100 }, { &s->dither,    0, 100 },
-        { &s->autostart, 0,   1 }, { &s->share,     0,   1 },
-        { &s->tbmode,    0,   TB_COVER }, { &s->autoupd,   0,   1 },
-    };
-    int i;
-    for (i = 0; i < (int)(sizeof(f) / sizeof(f[0])); i++) {
-        if (*f[i].v < f[i].lo) *f[i].v = f[i].lo;
-        if (*f[i].v > f[i].hi) *f[i].v = f[i].hi;
     }
 }
 
@@ -387,55 +345,7 @@ static void LoadSettings(void) {
     ClampSettings();
 }
 
-/* ---------------------------------------------------------------- noise --- */
-
-static unsigned lh(int x, int y, int seed) {
-    /* unsigned multiplies match linux/paper_core.h and avoid signed-overflow UB */
-    unsigned h = (unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^
-                 (unsigned)seed * 83492791u;
-    h = (h ^ (h >> 15)) * 2246822519u;
-    h ^= h >> 13;
-    h *= 3266489917u;
-    h ^= h >> 16;
-    return h;
-}
-static const float R32 = 2.3283064365386963e-10f;
-
-static float vnoise(float x, float y, int p, int seed) {
-    int x0 = (int)floorf(x), y0 = (int)floorf(y);
-    float fx = x - x0, fy = y - y0, v00, v10, v01, v11, a, b;
-    int xa, ya, xb, yb;
-    fx = fx * fx * (3.f - 2.f * fx);
-    fy = fy * fy * (3.f - 2.f * fy);
-    /* p is always a power of two (from NextPow2, doubled per octave), so
-     * masking wraps negative coordinates identically to ((x0 % p) + p) % p. */
-    int mask = p - 1;
-    xa = x0 & mask; ya = y0 & mask;
-    xb = (xa + 1) & mask; yb = (ya + 1) & mask;
-    v00 = lh(xa, ya, seed) * R32; v10 = lh(xb, ya, seed) * R32;
-    v01 = lh(xa, yb, seed) * R32; v11 = lh(xb, yb, seed) * R32;
-    a = v00 + (v10 - v00) * fx;
-    b = v01 + (v11 - v01) * fx;
-    return a + (b - a) * fy;
-}
-
-static float fbm(float x, float y, int p) {
-    float sum = 0.f, amp = 0.5f, tot = 0.f;
-    int i;
-    for (i = 0; i < 4; i++) {
-        sum += amp * vnoise(x, y, p, i * 101 + 7);
-        tot += amp;
-        amp *= 0.5f;
-        x *= 2.03f; y *= 2.01f; p *= 2;
-    }
-    return sum / tot;
-}
-
-static int NextPow2(int v) {
-    int p = 1;
-    while (p < v) p <<= 1;
-    return p;
-}
+/* noise helpers (lh, vnoise, fbm, NextPow2) come from paper_core.h */
 
 
 
@@ -537,166 +447,24 @@ static int     g_nmi;
 static volatile LONG g_stop_thread;
 static volatile LONG g_pepoch[MAX_MON];
 
-/* One fbm is four octaves of value noise weighted 0.533/0.267/0.133/0.067.
- * Averaging shrinks the spread, so the deviation from the midpoint is far
- * narrower than the [0,1] that a naive |2n-1| suggests.  Measured over a full
- * 1800x1125 frame the grain field's folded magnitude has mean 0.216, sd 0.152
- * and max 0.895 (2026-10-27, single-field after the pattern decoupling).  The
- * scale is ~1/(3 sigma) of that spread, so the swing reaches its design
- * range at about three sigma and clips only past it; the alpha it buys at
- * intensity 30 is median 38 / p99 68, matching the calibration the user
- * accepted in 2.7.23.  Keep it tied to the noise: if the octave weights or
- * the field count change, re-measure and update this.  Keep it identical
- * to linux/paper_core.h. */
-#define PAPER_MAG_SCALE 2.3f
-
-typedef struct {
-    SETTINGS s;
-    int pg, pf, pm, wr, wg_r, wb_r, dr, dg, db, bias, spread;
-    int fspread, bspread;      /* fibre/blotch own alpha-modulation gain */
-    float fs;                  /* coordinate scale: 1 full, step in preview */
-} PAPERPARAMS;
-
-static PAPERPARAMS PaperParams(int w, float fs, const SETTINGS *sp) {
-    PAPERPARAMS p;
-    int wb;
-    /* Warmth spans cool -> neutral(50) -> aged amber. The old mapping only
-     * moved endpoints by ~24/255 and never went below neutral, so 0-100
-     * looked identical on screen (user feedback: "too calm"). Signed swing:
-     * cool reduces red and raises blue; warm raises red/brown and cuts blue. */
-    int tw = sp->warmth * 2 - 100;          /* -100 cool .. +100 warm */
-    int cool = tw < 0 ? -tw : 0;
-    int warm = tw > 0 ? tw : 0;
-    p.s = *sp;
-    /* fs is device pixels per sampling unit.  It scales ALL noise frequencies
-     * at once, so a coarser grid samples a coarser paper (same character,
-     * larger features) instead of aliasing fine grain into a flat smear - the
-     * 8px preview used to make grain changes look dead until the full refine
-     * landed (user feedback: "grain lags behind").  The Linux port passes the
-     * buffer/logical ratio here, which is what keeps the texture a property of
-     * the surface rather than of the pixel grid: the lattice below is derived
-     * from `w` in sampling units, so a 2880px buffer at 1.6x and a 1800px
-     * buffer at 1.0x render the SAME pattern (measured: sampling raw device
-     * pixels made identical settings differ completely between the two,
-     * 2026-10-24). */
-    p.fs = fs > 0.f ? fs : 1.f;
-    /* PaperParams is the only place grain is consumed and both the period
-     * below and PaperPixel divide by it, so the clamp has to land in the copy
-     * the pixel loop reads: a caller that skipped ClampSettingsOf must not be
-     * able to divide by zero or flood the frame with 0/0 noise inside a bake
-     * thread. */
-    if (p.s.grain < 1) p.s.grain = 1;
-    p.pg = NextPow2(w / p.s.grain + 2);
-    p.pf = NextPow2(w / 2 + 2);
-    p.pm = NextPow2(w / 90 + 2);
-    wb = warm * 44 / 100;
-    /* The highlight family used to sit at 236..255, i.e. inside the range of a
-     * white page, so the positive half of the noise was invisible on light
-     * content: the paper could only darken, and warmth - whose whole job is
-     * tinting the highlight branch - had almost nothing to tint.  Pulling the
-     * highlights down to 222..244 keeps the cream cast while putting them
-     * below any plausible background. */
-    p.wr = 244 - cool * 55 / 100;           /* highlight red: cool drops to 189 */
-    p.wg_r = 238 + cool / 25 - warm / 7;    /* highlight green */
-    p.wb_r = 222 + cool / 5 - wb;           /* highlight blue (255-capped when cool) */
-    if (p.wb_r > 255) p.wb_r = 255;
-    p.dr = 145 + warm / 8 - cool * 40 / 100;  /* shadow red   */
-    p.dg = 133 + warm / 10 - cool / 8;        /* shadow green */
-    p.db = 108 - wb + cool / 2;               /* shadow blue  */
-    /* Strength is an opacity budget, so it has to be spent on opacity.  The old
-     * mapping made `bias + spread == intensity`, i.e. a ceiling of 40/255
-     * (15.7%) for a slider that every neighbouring control runs to 100, and the
-     * folded `mag` then delivered only 16% of even that.  With the magnitude
-     * normalised (see PAPER_MAG_SCALE) the same budget buys a real veil: at the
-     * default intensity 30 the median opacity is 15% and the peak 29%, where
-     * the old code's *maximum* setting reached 7% median / 18% peak.
-     *
-     * `bias` stays a floor so the paper never vanishes in the middle of a
-     * texture; `spread` is the swing on top of it.  The 6/5 factor keeps the
-     * top setting a pleasant 21% median rather than a grey wash - measured
-     * against rendered candidates over a white page (2026-10-23). */
-    p.bias = sp->intensity / 4;             /* 0..10  */
-    p.spread = sp->intensity * 6 / 5;       /* 0..48  */
-    /* Fibre and blotch used to only nudge the noise mix (early feedback:
-     * "they don't seem to do much"). They now add their own alpha modulation
-     * on top of the grain field's swing, scaled with the strength slider, so
-     * the endpoints are unmistakable and 0 still means off.  The gain is one
-     * float expression with a single truncation at the end; over every
-     * reachable spread/fibre pair it rounds to exactly what the old
-     * `spread * 13 * fibre / 10 / 100` produced, so the visible gain comes
-     * from the spread change above. */
-    p.fspread = (int)(p.spread * 1.3f * sp->fibre / 100.f);   /* up to +1.3x */
-    p.bspread = (int)(p.spread * 1.2f * sp->blotch / 100.f);  /* up to +1.2x */
-    return p;
-}
-
-static void PaperPixel(unsigned char *out, int x, int y, const PAPERPARAMS *p) {
-    /* fs scales ALL noise frequencies at once: the 8px preview grid samples
-     * a coarser paper (same character, 8x larger features) instead of
-     * aliasing fine grain into a flat smear - the old preview made grain
-     * changes look dead until the full refine landed (user feedback: "grain
-     * lags behind"). */
-    float u = (float)x / p->fs, v = (float)y / p->fs;
-    float grain = fbm(u / (float)p->s.grain, v / (float)p->s.grain, p->pg);
-    float fibre = fbm(u / 2.f, v / 12.f, p->pf);
-    float macro = fbm(u / 90.f, v / 70.f, p->pm);
-    /* The light/dark pattern is the grain field ALONE.  It used to be a
-     * weighted mix whose fibre and macro weights were the fibre and blotch
-     * SETTINGS, so moving those sliders re-decided which patches are warm
-     * highlights and which are shadows - a tenth of the screen flips sides
-     * between fibre 40 and 100 at the defaults (measured 2026-10-27), while
-     * adjacent steps moved under 2% of pixels.  Half the dial felt dead and
-     * the rest felt like a different paper: the user called it "same
-     * settings, different output".  Sliders must scale VISIBILITY, never
-     * re-weight the pattern: grain sizes the pattern, fibre and blotch are
-     * pure alpha overlays on it, and warmth only tints.  Keep identical to
-     * linux/paper_core.h. */
-    float d = (grain - 0.5f) * 2.f;
-    float mag = d < 0 ? -d : d;
-    /* Normalise the folded magnitude to the range the swing is scaled for; see
-     * PAPER_MAG_SCALE.  The fibre/blotch terms come from the same narrow
-     * distribution and get the same treatment. */
-    float magN = mag * PAPER_MAG_SCALE;
-    float fibN = fabsf(fibre - 0.5f) * 2.f * PAPER_MAG_SCALE;
-    float macN = fabsf(macro - 0.5f) * 2.f * PAPER_MAG_SCALE;
-    float a;
-    int ai, cr, cg, cb;
-    if (magN > 1.f) magN = 1.f;
-    if (fibN > 1.f) fibN = 1.f;
-    if (macN > 1.f) macN = 1.f;
-    /* One accumulation, one rounding: the old code cast each term to int
-     * separately, dropping up to a full level per term from a mean alpha of
-     * about 10. */
-    a = (float)p->bias + magN * (float)p->spread
-      + fibN * (float)p->fspread + macN * (float)p->bspread;
-    ai = (int)(a + 0.5f);
-    cr = d >= 0 ? p->wr : p->dr;
-    cg = d >= 0 ? p->wg_r : p->dg;
-    cb = d >= 0 ? p->wb_r : p->db;
-    if (ai < 0) ai = 0;
-    if (ai > 255) ai = 255;
-    out[0] = (unsigned char)(cb * ai / 255);
-    out[1] = (unsigned char)(cg * ai / 255);
-    out[2] = (unsigned char)(cr * ai / 255);
-    out[3] = (unsigned char)ai;
-}
+/* PAPER_MAG_SCALE, PAPERPARAMS, PaperParams and PaperPixel come from paper_core.h */
 
 static int PaperCancelled(volatile LONG *epoch, LONG expected) {
     return epoch && (InterlockedCompareExchange(&g_stop_thread, 0, 0) ||
                     InterlockedCompareExchange(epoch, 0, 0) != expected);
 }
 
+typedef struct { volatile LONG *epoch; LONG expected; } WIN_CANCEL_CTX;
+static int WinPaperCancelled(void *ctx) {
+    const WIN_CANCEL_CTX *wc = (const WIN_CANCEL_CTX *)ctx;
+    return PaperCancelled(wc->epoch, wc->expected);
+}
+
 static int BuildPaperFull(unsigned char *px, int w, int h, float fs,
                           const SETTINGS *sp, volatile LONG *epoch, LONG expected) {
-    float step = fs > 0.f ? fs : 1.f;
-    PAPERPARAMS p = PaperParams((int)((float)w / step + 0.5f), step, sp);
-    int x, y;
-    for (y = 0; y < h; y++) {
-        if (PaperCancelled(epoch, expected)) return 0;
-        for (x = 0; x < w; x++)
-            PaperPixel(px + 4 * ((size_t)y * w + x), x, y, &p);
-    }
-    return 1;
+    WIN_CANCEL_CTX wctx = { epoch, expected };
+    PAPERCANCEL c = { 0, epoch ? WinPaperCancelled : NULL, &wctx };
+    return PaperBuildPaperFullCore(px, w, h, fs, sp, epoch ? &c : NULL);
 }
 
 static void ExpandPaperRow(unsigned char *dst, const unsigned char *grid, int w) {
@@ -2419,22 +2187,8 @@ static int DumpBgraW(const WCHAR *path, unsigned char *bgra, int w, int h) {
     return ok;
 }
 
-/* composite the low-alpha veil over a stand-in app background (default light
-   gray) so the dump shows what the eye actually sees, not the raw bitmap.
-   Keep byte-identical to CompositeOver in linux/paper_core.h - the Linux
-   daemon, --dump-tex and the Linux tests share that one copy. */
+/* composite helper (CompositeOver) comes from paper_core.h */
 static int g_dump_bg = 235;
-static void CompositeOver(unsigned char *px, int w, int h, int bg) {
-    int i;
-    for (i = 0; i < w * h; i++) {
-        unsigned char *p = px + 4 * (size_t)i;
-        int a = p[3];
-        p[0] = (unsigned char)(p[0] + bg * (255 - a) / 255);
-        p[1] = (unsigned char)(p[1] + bg * (255 - a) / 255);
-        p[2] = (unsigned char)(p[2] + bg * (255 - a) / 255);
-        p[3] = 255;
-    }
-}
 
 static int DumpPaper(const WCHAR *path, int w, int h) {
     OVL ov;
@@ -4050,41 +3804,24 @@ static WCHAR g_dump_eink[MAX_PATH];
 static int g_dump_w = 960, g_dump_h = 600;
 
 static int SetKeyValue(SETTINGS *s, const WCHAR *arg) {
+    char buf[128];
+    int i;
     const WCHAR *eq = wcschr(arg, L'=');
-    WCHAR key[64];
-    int v;
-    if (!eq || eq - arg >= 64) return 0;
-    wcsncpy(key, arg, (size_t)(eq - arg));
-    key[eq - arg] = 0;
-    {   /* a malformed --set value must be refused, not become a silent 0,
-         * and values beyond INT_MAX must fail just like linux/paper_core.h */
-        const WCHAR *p = eq + 1;
-        unsigned long n;
-        if (!*p) return 0;
-        for (; *p; p++)
-            if (*p < L'0' || *p > L'9') return 0;
-        errno = 0;
-        n = wcstoul(eq + 1, NULL, 10);
-        if (errno || n > (unsigned long)INT_MAX) return 0;
-        v = (int)n;
+    if (!eq || wcslen(arg) >= sizeof buf) return 0;
+    for (i = 0; arg[i]; i++) {
+        if (arg[i] > 127) return 0;
+        buf[i] = (char)arg[i];
     }
-    if (!_wcsicmp(key, L"intensity")) s->intensity = v;
-    else if (!_wcsicmp(key, L"warmth")) s->warmth = v;
-    else if (!_wcsicmp(key, L"grain")) s->grain = v;
-    else if (!_wcsicmp(key, L"fibre")) s->fibre = v;
-    else if (!_wcsicmp(key, L"blotch")) s->blotch = v;
-    else if (!_wcsicmp(key, L"shades")) s->shades = v;
-    else if (!_wcsicmp(key, L"contrast")) s->contrast = v;
-    else if (!_wcsicmp(key, L"dither")) s->dither = v;
-    else if (!_wcsicmp(key, L"mode")) s->mode = v ? MODE_EINK : MODE_PAPER;
-    else if (!_wcsicmp(key, L"autostart")) { s->autostart = v ? 1 : 0; g_autostart_set = 1; }
-    else if (!_wcsicmp(key, L"share")) s->share = v ? 1 : 0;
-    else if (!_wcsicmp(key, L"tbmode")) { s->tbmode = v ? TB_COVER : TB_NOT_COVER; }
-    /* `tapebar` was the old boolean switch and is still an alias for tbmode. */
-    else if (!_wcsicmp(key, L"tapebar")) s->tbmode = v ? TB_COVER : TB_NOT_COVER;
-    else if (!_wcsicmp(key, L"autoupd")) s->autoupd = v ? 1 : 0;
-    else if (!_wcsicmp(key, L"master")) s->master = v ? 1 : 0;
-    else return 0;
+    buf[i] = 0;
+    /* Preserve Windows' legacy `tapebar` alias and autostart-tracking flag */
+    if (!_strnicmp(buf, "tapebar=", 8)) {
+        char mapped[128];
+        snprintf(mapped, sizeof mapped, "tbmode=%s", buf + 8);
+        if (!PaperSetKeyValueA(s, mapped)) return 0;
+    } else if (!PaperSetKeyValueA(s, buf)) {
+        return 0;
+    }
+    if (!_strnicmp(buf, "autostart=", 10)) g_autostart_set = 1;
     g_has_set = 1;
     return 1;
 }

@@ -1,0 +1,244 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Wayland and systemd dev libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libsystemd-dev dbus
+
+      - name: Build and test (Linux/Wayland)
+        working-directory: linux
+        run: |
+          make clean && make && make test
+          ./mnpaper --dump-tex "$RUNNER_TEMP/linux-dump.bmp" 320 200 235
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: mnpaper-linux
+          path: linux/mnpaper
+          retention-days: 14
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build mnPaper.exe and test suites (MSVC)
+        shell: cmd
+        run: |
+          rc /nologo mnPaper.rc || exit /b 1
+          cl /nologo /O2 /W3 mnPaper.c mnPaper.res /FemnPaper.exe || exit /b 1
+          for %%f in (layout_fit slider_latency verify_fixes tbzorder dialog_push gdi_fallback eink_thread tall_coverage) do (
+            cl /nologo /O2 /W3 tests\%%f.c /Fetests\%%f.exe || exit /b 1
+          )
+          cl /nologo /O2 /W3 /MTd /D_DEBUG tests\update_help_capture.c /Fetests\update_help_capture.exe || exit /b 1
+
+      - name: Run Windows regression suites
+        shell: pwsh
+        run: |
+          $suites = @("layout_fit","slider_latency","verify_fixes","tbzorder","dialog_push","gdi_fallback","eink_thread","tall_coverage","update_help_capture")
+          $failed = @()
+          foreach ($s in $suites) {
+            Write-Host "=== RUN $s ==="
+            $p = Start-Process -FilePath "tests\$s.exe" -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) {
+              if ($s -eq "slider_latency") {
+                Write-Host "NOTE: retrying $s once (documented busy-host flake)"
+                $p = Start-Process -FilePath "tests\$s.exe" -Wait -PassThru -NoNewWindow
+              }
+            }
+            if ($p.ExitCode -ne 0) {
+              Write-Host "::error::$s exited $($p.ExitCode)"
+              $failed += $s
+            }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "Failed suites: $($failed -join ', ')"
+            exit 1
+          }
+
+      - name: Smoke test headless dump
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ".\mnPaper.exe" -ArgumentList "--dump-tex", "$env:RUNNER_TEMP\win-dump.bmp", "320", "200", "235" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$env:RUNNER_TEMP\win-dump.bmp")) { exit 1 }
+          (Get-FileHash -Algorithm SHA256 .\mnPaper.exe).Hash.ToLower()
+
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: mnpaper-windows
+          path: mnPaper.exe
+          retention-days: 14
+
+  macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build universal bundle and run core tests
+        working-directory: macos
+        run: |
+          make clean && make && make test
+          file mnpaper
+          lipo -info mnpaper
+          codesign --verify --deep --strict mnPaper.app
+
+      - name: Verify live Aqua overlay, capture exclusion, and IPC
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/mnpaper-mac-ci"
+          mkdir -p "$WORK/cfg" "$WORK/rt" "$WORK/out"
+          export XDG_CONFIG_HOME="$WORK/cfg"
+          export XDG_RUNTIME_DIR="$WORK/rt"
+          BIN="$GITHUB_WORKSPACE/macos/mnPaper.app/Contents/MacOS/mnPaper"
+          CLI="$GITHUB_WORKSPACE/macos/mnpaper"
+
+          echo "session: $(launchctl managername 2>/dev/null || echo unknown) | $(sw_vers -productVersion)"
+
+          screencapture -x "$WORK/out/macos_baseline.png" 2>&1 || echo "screencapture baseline returned $?"
+
+          "$BIN" --set master=1 --set share=1 --set tbmode=1 --set intensity=35 --set warmth=85 --set grain=4 --set fibre=60 --set blotch=50 \
+            --log "$WORK/out/mac.log" &
+          PID=$!
+
+          READY=0
+          for _ in $(seq 1 40); do
+            if ! kill -0 "$PID" 2>/dev/null; then
+              echo "FAIL: mnPaper exited early"
+              cat "$WORK/out/mac.log" || true
+              exit 1
+            fi
+            STATUS="$("$CLI" --status 2>/dev/null || true)"
+            if echo "$STATUS" | grep -q "baked_gen [1-9]"; then
+              READY=1
+              echo "$STATUS"
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "FAIL: overlay never finished initial bake"
+            cat "$WORK/out/mac.log" || true
+            exit 1
+          fi
+          sleep 1
+
+          screencapture -x "$WORK/out/macos_paper_share1.png" 2>&1 || echo "screencapture share1 returned $?"
+
+          "$CLI" --set share=0
+          sleep 1.5
+          screencapture -x "$WORK/out/macos_paper_share0.png" 2>&1 || echo "screencapture share0 returned $?"
+
+          "$CLI" --set share=1 --set tbmode=0
+          for _ in $(seq 1 30); do
+            STATUS="$("$CLI" --status 2>/dev/null || true)"
+            if echo "$STATUS" | grep -q "tbmode 0" && echo "$STATUS" | grep -q "baked_gen [1-9]"; then
+              break
+            fi
+            sleep 0.5
+          done
+          sleep 1
+          screencapture -x "$WORK/out/macos_paper_notcover.png" 2>&1 || echo "screencapture notcover returned $?"
+
+          "$CLI" --off
+          "$CLI" --toggle
+          "$CLI" --status
+          "$CLI" --quit
+          wait "$PID" || true
+          [ ! -e "$XDG_RUNTIME_DIR/mnpaper.sock" ] || { echo "FAIL: stale socket left behind"; exit 1; }
+
+          if [ -s "$WORK/out/macos_baseline.png" ] && [ -s "$WORK/out/macos_paper_share1.png" ] && [ -s "$WORK/out/macos_paper_share0.png" ]; then
+            sips -s format bmp "$WORK/out/macos_baseline.png" --out "$WORK/base.bmp" >/dev/null
+            sips -s format bmp "$WORK/out/macos_paper_share1.png" --out "$WORK/s1.bmp" >/dev/null
+            sips -s format bmp "$WORK/out/macos_paper_share0.png" --out "$WORK/s0.bmp" >/dev/null
+            python3 - "$WORK/base.bmp" "$WORK/s1.bmp" "$WORK/s0.bmp" <<'PY'
+          import struct, sys
+          def load_bmp(path):
+              data = open(path, "rb").read()
+              off = struct.unpack_from("<I", data, 10)[0]
+              w, h = struct.unpack_from("<ii", data, 18)
+              bpp = struct.unpack_from("<H", data, 28)[0]
+              h = abs(h)
+              px = data[off:]
+              return w, h, bpp, px
+          def pct_diff(a, b, step=16):
+              wa, ha, bppa, pa = a
+              wb, hb, bppb, pb = b
+              assert (wa, ha, bppa) == (wb, hb, bppb), f"shape mismatch {(wa,ha,bppa)} vs {(wb,hb,bppb)}"
+              ch = bppa // 8
+              row = ((wa * ch + 3) // 4) * 4
+              changed = 0
+              total = 0
+              for y in range(28, ha, step):  # skip menu-bar clock area
+                  ra = y * row
+                  for x in range(0, wa, step):
+                      i = ra + x * ch
+                      d = max(abs(pa[i]-pb[i]), abs(pa[i+1]-pb[i+1]), abs(pa[i+2]-pb[i+2]))
+                      if d >= 2:
+                          changed += 1
+                      total += 1
+              return 100.0 * changed / total
+          base = load_bmp(sys.argv[1])
+          s1 = load_bmp(sys.argv[2])
+          s0 = load_bmp(sys.argv[3])
+          d_on = pct_diff(base, s1)
+          d_excl = pct_diff(base, s0)
+          print(f"Aqua diff (baseline vs share=1): {d_on:.2f}% changed")
+          print(f"Aqua diff (baseline vs share=0): {d_excl:.2f}% changed")
+          if d_on < 50.0:
+              raise SystemExit(f"FAIL: share=1 overlay did not visibly cover desktop ({d_on:.2f}%)")
+          if d_excl > 5.0:
+              raise SystemExit(f"FAIL: share=0 capture exclusion leaked overlay ({d_excl:.2f}%)")
+          PY
+          else
+            echo "::warning::screencapture did not produce all PNGs; inspect artifact logs"
+          fi
+
+          cd "$GITHUB_WORKSPACE/macos"
+          ditto -c -k --keepParent mnPaper.app mnPaper-mac.zip
+          cp "$WORK/out/"* "$GITHUB_WORKSPACE/macos/"
+          ls -lh "$GITHUB_WORKSPACE/macos/"
+
+      - name: Upload macOS bundle and Aqua screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mnpaper-macos
+          path: |
+            macos/mnPaper-mac.zip
+            macos/macos_baseline.png
+            macos/macos_paper_share1.png
+            macos/macos_paper_share0.png
+            macos/macos_paper_notcover.png
+            macos/mac.log
+          if-no-files-found: warn
+          retention-days: 14

@@ -80,9 +80,12 @@
 #include "protocols/wlr-layer-shell-unstable-v1.h"
 #include "protocols/fractional-scale-v1.h"
 #include "protocols/viewporter.h"
-#include "paper_core.h"
+#include "../paper_core.h"
 #include "tray.h"
 #include "../version.h"
+
+extern FILE *paper_log_file;
+void PAPERLOG(const char *fmt, ...);
 
 #define APP_VERSION MNVER_STR "-wayland"
 
@@ -433,6 +436,18 @@ static volatile sig_atomic_t g_quit;
  * compositor.  A settings change cancels an in-flight bake row-wise via
  * atomic g_settings_gen, and stale results are dropped at present time. */
 
+struct JOB_CANCEL_CTX {
+    const atomic_int *stop_ext;
+    const atomic_int *gen;
+    int want_gen;
+};
+static int JobCancelCheck(void *ctx) {
+    const struct JOB_CANCEL_CTX *jc = ctx;
+    if (atomic_load_explicit(jc->stop_ext, memory_order_relaxed)) return 1;
+    if (atomic_load_explicit(jc->gen, memory_order_relaxed) != jc->want_gen) return 1;
+    return 0;
+}
+
 struct JOB { int used; int idx, w, h, gen; uint64_t oid; float fs; SETTINGS s; };
 static struct JOB g_job[MAX_MON];
 static int g_baking[MAX_MON];          /* gen the worker is baking now, 0 = idle */
@@ -443,8 +458,7 @@ static pthread_mutex_t g_wlock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_wake  = PTHREAD_COND_INITIALIZER;
 static pthread_t       g_worker;
 static int             g_worker_on;
-static PAPERCANCEL     g_wcancel;        /* live stop flag the worker re-reads
-                                        * every row; WorkerStop raises it */
+static atomic_int      g_wstop;          /* live stop flag; WorkerStop raises it */
 
 static int g_pipe[2] = { -1, -1 };     /* worker -> event loop "done" ping */
 
@@ -479,7 +493,7 @@ static void *WorkerMain(void *unused) {
     for (;;) {
         struct JOB job;
         int i = -1, found = 0;
-        while (!atomic_load_explicit(&g_wcancel.stop, memory_order_relaxed)) {
+        while (!atomic_load_explicit(&g_wstop, memory_order_relaxed)) {
             int k;
             for (k = 0; k < MAX_MON; k++)
                 if (g_job[k].used) break;
@@ -497,12 +511,9 @@ static void *WorkerMain(void *unused) {
             size_t bytes = (size_t)job.w * (size_t)job.h * 4u;
             unsigned char *px = malloc(bytes ? bytes : 4);
             double began = NowMs();
-            PAPERCANCEL jc;
+            struct JOB_CANCEL_CTX jctx = { &g_wstop, &g_settings_gen, job.gen };
+            PAPERCANCEL jc = { 0, JobCancelCheck, &jctx };
             int built;
-            memset(&jc, 0, sizeof jc);
-            jc.stop_ext = &g_wcancel.stop;
-            jc.gen = &g_settings_gen;
-            jc.want_gen = job.gen;
             built = px && BuildPaperFull(px, job.w, job.h, job.fs, &job.s, &jc);
             if (built) {
                 struct RESULT r;
@@ -544,7 +555,7 @@ static void *WorkerMain(void *unused) {
 
 static void WorkerStop(void) {
     pthread_mutex_lock(&g_wlock);
-    atomic_store_explicit(&g_wcancel.stop, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_wstop, 1, memory_order_relaxed);
     pthread_cond_broadcast(&g_wake);
     pthread_mutex_unlock(&g_wlock);
     if (g_worker_on) pthread_join(g_worker, NULL);

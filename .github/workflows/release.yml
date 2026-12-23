@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Verify tag matches version.h
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          hdr=$(git show "$GITHUB_SHA:version.h" | sed -n 's/^#define MNVER_STR *"\(.*\)"/\1/p')
+          echo "tag=$tag version.h=$hdr"
+          if [ "$tag" != "$hdr" ]; then
+            echo "::error::tag $tag does not match MNVER_STR $hdr in version.h"
+            exit 1
+          fi
+
+      - name: Download built artifacts from CI
+        uses: actions/download-artifact@v7
+        with:
+          path: dist
+
+      - name: Prepare versioned release assets
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          mkdir -p release
+          cp dist/mnpaper-linux/mnpaper "release/mnpaper-${ver}"
+          chmod +x "release/mnpaper-${ver}"
+          cp dist/mnpaper-windows/mnPaper.exe "release/mnPaper.exe"
+          cp dist/mnpaper-macos/mnPaper-mac.zip "release/mnPaper-${ver}-macos-universal.zip"
+          (cd release && sha256sum "mnpaper-${ver}" "mnPaper.exe" "mnPaper-${ver}-macos-universal.zip" | tee SHA256SUMS.txt)
+
+      - name: Create/update GitHub Release with all 3 OS assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" \
+            release/* \
+            --clobber
+
+      - name: Update Windows update feed (version.txt) on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          pin=$(sha256sum release/mnPaper.exe | awk '{print $1}')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '%s\n%s\n' "$ver" "$pin" > version.txt
+          if ! git diff --quiet version.txt; then
+            git add version.txt
+            git commit -m "Feed: ${ver} with mnPaper.exe SHA-256 pin [skip ci]"
+            git push origin HEAD:main
+          else
+            echo "version.txt already matches ${ver}"
+          fi

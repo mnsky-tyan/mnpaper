@@ -16,6 +16,12 @@ linux/mnpaper
 linux/tests/test_core
 linux/tests/test_tray
 linux/*.o
+# macos/ (AppKit port) build output
+macos/mnpaper
+macos/mnPaper.app/
+macos/tests/test_core
+macos/*.zip
+macos/*.png
 # tests/ as a whole used to hide every NEW suite from git status and from
 # `git add tests/` (2026-10-04 review); the global patterns above already
 # cover tests build artefacts, so only the one internal file needs naming.
