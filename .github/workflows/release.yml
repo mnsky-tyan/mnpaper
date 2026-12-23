@@ -48,7 +48,7 @@ jobs:
           chmod +x "release/mnpaper-${ver}"
           cp dist/mnpaper-windows/mnPaper.exe "release/mnPaper.exe"
           cp dist/mnpaper-macos/mnPaper-mac.zip "release/mnPaper-${ver}-macos-universal.zip"
-          sha256sum release/* | tee release/SHA256SUMS.txt
+          (cd release && sha256sum "mnpaper-${ver}" "mnPaper.exe" "mnPaper-${ver}-macos-universal.zip" | tee SHA256SUMS.txt)
 
       - name: Create/update GitHub Release with all 3 OS assets
         env:

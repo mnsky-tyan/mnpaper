@@ -356,6 +356,7 @@ static int MacCancelCheck(void *ctx) {
 @property (nonatomic, assign) int bh;
 @property (nonatomic, assign) float fs;
 @property (nonatomic, assign) int bakedGen;
+@property (nonatomic, assign) int queuedGen;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, assign) CGFloat logicalW;
 @property (nonatomic, assign) CGFloat logicalH;
@@ -474,6 +475,7 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
         ov.backingScale = scale;
         ov.fs = (float)bw / (float)fr.size.width;
         ov.bakedGen = 0;
+        ov.queuedGen = 0;
         ov.name = sc.localizedName ?: @"display";
         [self.overlays addObject:ov];
 
@@ -511,26 +513,39 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     SETTINGS snap = g_s;
     for (NSUInteger i = 0; i < self.overlays.count; i++) {
         MnOverlay *ov = self.overlays[i];
-        if (ov.bakedGen == gen) continue;
+        if (ov.bakedGen == gen || ov.queuedGen == gen) continue;
+        ov.queuedGen = gen;
         int bw = ov.bw, bh = ov.bh;
         float fs = ov.fs;
         CGFloat scale = ov.backingScale;
         NSUInteger idx = i;
+        __weak MnOverlay *weakOv = ov;
         dispatch_async(self.bakeQueue, ^{
             if (atomic_load_explicit(&g_stopping, memory_order_relaxed)) return;
             if (atomic_load_explicit(&g_settings_gen, memory_order_relaxed) != gen) return;
             size_t bytes = (size_t)bw * (size_t)bh * 4u;
             NSMutableData *buf = [NSMutableData dataWithLength:bytes];
-            if (!buf) return;
+            if (!buf) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    MnOverlay *cur = weakOv;
+                    if (cur && cur.queuedGen == gen) cur.queuedGen = 0;
+                });
+                return;
+            }
             struct MAC_CANCEL_CTX mctx = { gen };
             PAPERCANCEL cancel = { 0, MacCancelCheck, &mctx };
             double t0 = NowMs();
-            if (!BuildPaperFull((unsigned char *)buf.mutableBytes, bw, bh, fs, &snap, &cancel))
+            if (!BuildPaperFull((unsigned char *)buf.mutableBytes, bw, bh, fs, &snap, &cancel)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    MnOverlay *cur = weakOv;
+                    if (cur && cur.queuedGen == gen) cur.queuedGen = 0;
+                });
                 return;
+            }
             double ms = NowMs() - t0;
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (idx >= self.overlays.count) return;
-                MnOverlay *cur = self.overlays[idx];
+                MnOverlay *cur = weakOv;
+                if (!cur) return;
                 if (cur.bw != bw || cur.bh != bh || cur.fs != fs) return;
                 if (atomic_load_explicit(&g_settings_gen, memory_order_relaxed) != gen) return;
                 CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -547,9 +562,12 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
                     [CATransaction commit];
                     CGImageRelease(img);
                     cur.bakedGen = gen;
+                    cur.queuedGen = 0;
                     L("output %lu: baked %dx%d in %.0f ms%s",
                       (unsigned long)idx, bw, bh, ms,
                       g_s.master ? "" : " (hidden, armed)");
+                } else if (cur.queuedGen == gen) {
+                    cur.queuedGen = 0;
                 }
                 if (prov) CGDataProviderRelease(prov);
                 if (cs) CGColorSpaceRelease(cs);
