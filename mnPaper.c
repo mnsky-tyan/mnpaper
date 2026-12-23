@@ -40,6 +40,8 @@
 #pragma comment(lib, "bcrypt.lib")
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -154,9 +156,11 @@ static LONG WINAPI CrashDump(EXCEPTION_POINTERS *ep) {
     WCHAR path[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH - 19);
     WCHAR *slash;
+    if (n == 0 || n >= MAX_PATH - 19) return EXCEPTION_CONTINUE_SEARCH;
     path[n] = 0;
     slash = wcsrchr(path, L'\\');
-    if (slash) *slash = 0;
+    if (!slash) return EXCEPTION_CONTINUE_SEARCH;
+    *slash = 0;
     lstrcatW(path, L"\\mnpaper-crash.dmp");
     f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                     FILE_ATTRIBUTE_NORMAL, NULL);
@@ -195,9 +199,8 @@ static FILE *g_log;
 static void L(const char *fmt, ...) {
     va_list ap;
     char buf[512];
-    int n;
     va_start(ap, fmt);
-    n = _vsnprintf(buf, sizeof buf, fmt, ap);
+    _vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     buf[sizeof buf - 1] = 0;
     OutputDebugStringA(buf);   /* visible in DbgView, no log file needed */
@@ -387,7 +390,9 @@ static void LoadSettings(void) {
 /* ---------------------------------------------------------------- noise --- */
 
 static unsigned lh(int x, int y, int seed) {
-    unsigned h = (unsigned)(x * 73856093 ^ y * 19349663 ^ seed * 83492791);
+    /* unsigned multiplies match linux/paper_core.h and avoid signed-overflow UB */
+    unsigned h = (unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^
+                 (unsigned)seed * 83492791u;
     h = (h ^ (h >> 15)) * 2246822519u;
     h ^= h >> 13;
     h *= 3266489917u;
@@ -402,8 +407,11 @@ static float vnoise(float x, float y, int p, int seed) {
     int xa, ya, xb, yb;
     fx = fx * fx * (3.f - 2.f * fx);
     fy = fy * fy * (3.f - 2.f * fy);
-    xa = ((x0 % p) + p) % p; ya = ((y0 % p) + p) % p;
-    xb = (xa + 1) % p;         yb = (ya + 1) % p;
+    /* p is always a power of two (from NextPow2, doubled per octave), so
+     * masking wraps negative coordinates identically to ((x0 % p) + p) % p. */
+    int mask = p - 1;
+    xa = x0 & mask; ya = y0 & mask;
+    xb = (xa + 1) & mask; yb = (ya + 1) & mask;
     v00 = lh(xa, ya, seed) * R32; v10 = lh(xb, ya, seed) * R32;
     v01 = lh(xa, yb, seed) * R32; v11 = lh(xb, yb, seed) * R32;
     a = v00 + (v10 - v00) * fx;
@@ -1194,23 +1202,14 @@ static void Housekeeping(void) {
         if (g_s.tbmode != TB_COVER)
             for (j = 0; j < g_ntb; j++)  /* only slots this cycle produced */
                 if (g_tb_state[j] == 2) { tb_up = 1; break; }
-        if (!tb_up) {
+        if (!tb_up && g_n > 0) {
             h = GetTopWindow(NULL);
             walked = 0;
             while (h && walked < 24) {     /* cap the walk; ours sits near the top */
-                int ours = 0;
-                walked++;
                 RECT r;
                 DWORD pid = 0;
+                walked++;
                 if (g_ov[0].hwnd == h) break;             /* reached the top overlay */
-                for (i = 0; i < g_n; i++) {
-                    int s;
-                    if (g_ov[i].hwnd == h) { ours = 1; break; }
-                    for (s = 0; s < g_ov[i].n_strips; s++)
-                        if (g_ov[i].shwnd[s] == h) { ours = 1; break; }
-                    if (ours) break;
-                }
-                if (ours) { h = GetWindow(h, GW_HWNDNEXT); continue; }
                 GetWindowThreadProcessId(h, &pid);
                 if (pid == mypid) { h = GetWindow(h, GW_HWNDNEXT); continue; }
                 if (!IsWindowVisible(h)) { h = GetWindow(h, GW_HWNDNEXT); continue; }
@@ -1596,13 +1595,14 @@ static void EinkFreeBuffers(void) {
 
 static void EinkShutdownCapture(void);
 
-/* Pure function of (src, dst, w, h): no globals read except the settings,
- * so it is safe to run on the worker thread and in the headless dump. */
-static void EinkRender(const unsigned char *src, unsigned char *dst, int w, int h) {
+/* Pure function of (src, dst, w, h, sp): safe to run on the worker thread
+ * when given a snapshotted SETTINGS copy. */
+static void EinkRenderWith(const unsigned char *src, unsigned char *dst,
+                           int w, int h, const SETTINGS *sp) {
     int x, y;
-    int levels = g_s.shades;
-    double gain = 0.6 + (g_s.contrast / 100.0) * 1.4;
-    double ds = g_s.dither / 100.0;
+    int levels = sp->shades;
+    double gain = 0.6 + (sp->contrast / 100.0) * 1.4;
+    double ds = sp->dither / 100.0;
     double scale = (levels > 1) ? 255.0 / (levels - 1) : 0.0;
 
     if (w <= 0 || h <= 0 || !src || !dst) return;
@@ -1624,6 +1624,10 @@ static void EinkRender(const unsigned char *src, unsigned char *dst, int w, int 
             d[3] = 255;
         }
     }
+}
+
+static void EinkRender(const unsigned char *src, unsigned char *dst, int w, int h) {
+    EinkRenderWith(src, dst, w, h, &g_s);
 }
 
 /* Returns 1 when a frame was actually copied into ov->bits, 0 when there was
@@ -2124,7 +2128,8 @@ static DWORD WINAPI EinkWorker(LPVOID unused) {
     for (;;) {
         int i, pick = -1;
         unsigned char *src = NULL;
-        LONG rendered_gen;
+        LONG rendered_gen = 0;
+        SETTINGS snap;
         EnterCriticalSection(&g_ecs);
         for (i = 0; i < EINK_SLOTS; i++)
             if (g_ecap_state[i] == 1) { pick = i; break; }            /* newest */
@@ -2136,6 +2141,10 @@ static DWORD WINAPI EinkWorker(LPVOID unused) {
             for (i = 0; i < EINK_SLOTS; i++)
                 if (g_ecap_state[i] == 3) { pick = i; src = g_ecap[i]; break; }
         }
+        if (src) {
+            rendered_gen = InterlockedCompareExchange(&g_eset_gen, 0, 0);
+            snap = g_s;
+        }
         LeaveCriticalSection(&g_ecs);
         if (!src) {
             if (g_estop) break;
@@ -2143,12 +2152,8 @@ static DWORD WINAPI EinkWorker(LPVOID unused) {
             continue;
         }
         /* the heavy step, outside the lock: nobody else touches the build
-         * buffer while the worker owns it. Snapshot the generation first: a
-         * settings bump landing mid-render must survive the write-back, or
-         * the frame built from the old settings is published as up to date
-         * and the adjustment is lost until an unrelated capture arrives. */
-        rendered_gen = g_eset_gen;
-        EinkRender(src, g_ebuild, g_vsw, g_vsh);
+         * buffer or snap while the worker owns them. */
+        EinkRenderWith(src, g_ebuild, g_vsw, g_vsh, &snap);
         EnterCriticalSection(&g_ecs);
         {   /* publish: what was the build buffer becomes the shown one */
             unsigned char *t = g_eproc_show;
@@ -2376,40 +2381,42 @@ static void EinkTick(void) {
 
 
 /* headless dump support (validation without touching the screen) */
-static void DumpBgra(const char *path, unsigned char *bgra, int w, int h) {
+static int DumpBgraW(const WCHAR *path, unsigned char *bgra, int w, int h) {
     BITMAPFILEHEADER fh;
     BITMAPINFOHEADER ih;
     FILE *f;
-    int x, y;
+    int x, y, ok = 1;
     int stride = ((w * 3 + 3) / 4) * 4;
-    unsigned char *row = (unsigned char *)malloc(stride);
-    if (!row) return;
+    unsigned char *row = (unsigned char *)malloc((size_t)stride);
+    if (!row) return 0;
     memset(&fh, 0, sizeof fh);
     memset(&ih, 0, sizeof ih);
     fh.bfType = 0x4D42;
     fh.bfOffBits = sizeof fh + sizeof ih;
-    fh.bfSize = fh.bfOffBits + stride * h;
+    fh.bfSize = fh.bfOffBits + (DWORD)stride * (DWORD)h;
     ih.biSize = sizeof ih;
     ih.biWidth = w;
     ih.biHeight = h;
     ih.biPlanes = 1;
     ih.biBitCount = 24;
     ih.biCompression = BI_RGB;
-    f = fopen(path, "wb");
-    if (!f) { free(row); return; }
-    fwrite(&fh, 1, sizeof fh, f);
-    fwrite(&ih, 1, sizeof ih, f);
-    for (y = h - 1; y >= 0; y--) {          /* BMP is bottom-up */
+    f = _wfopen(path, L"wb");
+    if (!f) { free(row); return 0; }
+    if (fwrite(&fh, 1, sizeof fh, f) != sizeof fh ||
+        fwrite(&ih, 1, sizeof ih, f) != sizeof ih)
+        ok = 0;
+    for (y = h - 1; ok && y >= 0; y--) {          /* BMP is bottom-up */
         for (x = 0; x < w; x++) {
             unsigned char *s = bgra + 4 * ((size_t)y * w + x);
             row[x * 3 + 0] = s[0];
             row[x * 3 + 1] = s[1];
             row[x * 3 + 2] = s[2];
         }
-        fwrite(row, 1, stride, f);
+        if (fwrite(row, 1, (size_t)stride, f) != (size_t)stride) ok = 0;
     }
-    fclose(f);
+    if (fclose(f)) ok = 0;
     free(row);
+    return ok;
 }
 
 /* composite the low-alpha veil over a stand-in app background (default light
@@ -2429,24 +2436,26 @@ static void CompositeOver(unsigned char *px, int w, int h, int bg) {
     }
 }
 
-static void DumpPaper(const char *path, int w, int h) {
+static int DumpPaper(const WCHAR *path, int w, int h) {
     OVL ov;
+    int ok;
     memset(&ov, 0, sizeof ov);
     ov.w = w; ov.h = h;
-    ov.bits = malloc((size_t)w * h * 4);
-    if (!ov.bits) return;
+    ov.bits = malloc((size_t)w * (size_t)h * 4u);
+    if (!ov.bits) return 0;
     BuildPaper(&ov);
     CompositeOver((unsigned char *)ov.bits, w, h, g_dump_bg);
-    DumpBgra(path, (unsigned char *)ov.bits, w, h);
+    ok = DumpBgraW(path, (unsigned char *)ov.bits, w, h);
     free(ov.bits);
+    return ok;
 }
 
 /* synthetic desktop: gradient, blocks, text-like lines -> exercises e-ink */
-static void DumpEink(const char *path, int w, int h) {
-    int x, y;
-    unsigned char *cap = (unsigned char *)malloc((size_t)w * h * 4);
-    unsigned char *proc = (unsigned char *)malloc((size_t)w * h * 4);
-    if (!cap || !proc) { free(cap); free(proc); return; }
+static int DumpEink(const WCHAR *path, int w, int h) {
+    int x, y, ok = 0;
+    unsigned char *cap = (unsigned char *)malloc((size_t)w * (size_t)h * 4u);
+    unsigned char *proc = (unsigned char *)malloc((size_t)w * (size_t)h * 4u);
+    if (!cap || !proc) { free(cap); free(proc); return 0; }
     unsigned char *bgra = cap;
     g_vsw = w; g_vsh = h;
     for (y = 0; y < h; y++) {
@@ -2465,12 +2474,11 @@ static void DumpEink(const char *path, int w, int h) {
             }
         }
     }
-    if (cap && proc) {
-        EinkRender(cap, proc, w, h);
-        DumpBgra(path, proc, w, h);
-    }
+    EinkRender(cap, proc, w, h);
+    ok = DumpBgraW(path, proc, w, h);
     free(cap);
     free(proc);
+    return ok;
 }
 
 
@@ -2747,7 +2755,7 @@ static int FindHash64(const char *s, WCHAR *out) {
     for (; *p; p++) {
         char c = *p;
         if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-            if (++run > 64) return 0;
+            run++;
         } else {
             if (run == 64) {
                 for (i = 0; i < 64; i++) out[i] = (WCHAR)p[i - 64];
@@ -2804,10 +2812,12 @@ static int FeedFits(DWORD total, DWORD got, DWORD max_bytes) {
 static int HttpGetToMem(const WCHAR *url, DWORD max_bytes, DWORD recv_ms,
                         unsigned char **out_buf, DWORD *out_len, int *too_big) {
     WCHAR host[256] = L"", path[512] = L"", ua[32];
-    URL_COMPONENTSW uc = { sizeof(uc) };
+    URL_COMPONENTSW uc;
     HINTERNET ses = NULL, con = NULL, req = NULL;
     unsigned char *buf = NULL, *nb;
     DWORD cap = 0, total = 0, got = 0, status = 0, stlen = sizeof status;
+    memset(&uc, 0, sizeof uc);
+    uc.dwStructSize = sizeof uc;
     *out_buf = NULL;
     *out_len = 0;
     if (too_big) *too_big = 0;
@@ -2834,7 +2844,8 @@ static int HttpGetToMem(const WCHAR *url, DWORD max_bytes, DWORD recv_ms,
                              WINHTTP_NO_HEADER_INDEX) || status != 200)
         goto done;
     while (total < max_bytes) {
-        if (!WinHttpQueryDataAvailable(req, &got) || !got) break;
+        if (!WinHttpQueryDataAvailable(req, &got)) goto done;
+        if (!got) break;
         if (!FeedFits(total, got, max_bytes)) { if (too_big) *too_big = 1; goto done; }   /* more than the cap holds: refuse it whole */
         if (total + got > cap) {
             /* geometric growth: the old "cap = total + got" grew the buffer
@@ -3126,12 +3137,13 @@ static int BatchSafePath(const WCHAR *p) {
  * plain path when 8.3 alias creation is disabled on the volume. Returns 0 when
  * the chain cannot be built safely. */
 static int RelaunchAfterSwap(const WCHAR *exe) {
-    WCHAR exe8[MAX_PATH], tdir[MAX_PATH], cmdf[MAX_PATH + 32], cmd8[MAX_PATH + 32];
-    WCHAR line[2 * MAX_PATH + 8], cmd[2 * MAX_PATH + 64];
+    WCHAR exe8[MAX_PATH], tdir[MAX_PATH], cmdf[MAX_PATH + 48], cmd8[MAX_PATH + 48];
+    WCHAR sysdir[MAX_PATH], cmdexe[MAX_PATH + 16];
+    WCHAR line[2 * MAX_PATH + 8], cmd_esc[2 * (MAX_PATH + 48)], cmd[4 * (MAX_PATH + 48) + 96];
     char ansi[2 * MAX_PATH + 8];
-    int i, j = 0, n;
-    DWORD wrote;
-    HANDLE sf;
+    int i, j = 0, n, attempt;
+    DWORD wrote, sdn;
+    HANDLE sf = INVALID_HANDLE_VALUE;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     if (!GetShortPathNameW(exe, exe8, MAX_PATH) || !exe8[0] ||
@@ -3143,7 +3155,18 @@ static int RelaunchAfterSwap(const WCHAR *exe) {
         lstrcpynW(exe8, exe, MAX_PATH);
     }
     if (!GetTempPathW(MAX_PATH, tdir) || !tdir[0]) return 0;
-    _snwprintf(cmdf, MAX_PATH + 32, L"%smnpaper-upd.cmd", tdir);
+    /* CREATE_NEW with a unique name prevents a pre-planted file in %TEMP%
+     * from hijacking the relaunch batch script. */
+    for (attempt = 0; attempt < 8; attempt++) {
+        _snwprintf(cmdf, MAX_PATH + 48, L"%smnpaper-upd-%lu-%llu-%d.cmd",
+                   tdir, (unsigned long)GetCurrentProcessId(),
+                   (unsigned long long)GetTickCount64(), attempt);
+        cmdf[MAX_PATH + 47] = 0;
+        sf = CreateFileW(cmdf, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+        if (sf != INVALID_HANDLE_VALUE) break;
+    }
+    if (sf == INVALID_HANDLE_VALUE) return 0;
     line[j++] = L'@'; line[j++] = L'"';
     for (i = 0; exe8[i] && j < 2 * MAX_PATH; i++) {
         line[j++] = exe8[i];
@@ -3151,26 +3174,42 @@ static int RelaunchAfterSwap(const WCHAR *exe) {
     }
     line[j++] = L'"'; line[j++] = L'\r'; line[j++] = L'\n'; line[j] = 0;
     n = WideCharToMultiByte(GetOEMCP(), 0, line, -1, ansi, sizeof ansi, NULL, NULL);
-    if (n <= 0) return 0;
-    sf = CreateFileW(cmdf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                     FILE_ATTRIBUTE_NORMAL, NULL);
-    if (sf == INVALID_HANDLE_VALUE) return 0;
+    if (n <= 0) { CloseHandle(sf); DeleteFileW(cmdf); return 0; }
     if (!WriteFile(sf, ansi, (DWORD)n - 1, &wrote, NULL) || wrote != (DWORD)n - 1) {
         CloseHandle(sf);
+        DeleteFileW(cmdf);
         return 0;
     }
     CloseHandle(sf);
-    if (!GetShortPathNameW(cmdf, cmd8, MAX_PATH + 32) || !cmd8[0] ||
+    if (!GetShortPathNameW(cmdf, cmd8, MAX_PATH + 48) || !cmd8[0] ||
         !BatchSafePath(cmd8)) {
-        if (!BatchSafePath(cmdf)) return 0;
-        lstrcpynW(cmd8, cmdf, MAX_PATH + 32);
+        if (!BatchSafePath(cmdf)) { DeleteFileW(cmdf); return 0; }
+        lstrcpynW(cmd8, cmdf, MAX_PATH + 48);
+    }
+    j = 0;
+    for (i = 0; cmd8[i] && j + 2 < (int)(sizeof cmd_esc / sizeof cmd_esc[0]); i++) {
+        cmd_esc[j++] = cmd8[i];
+        if (cmd8[i] == L'%') cmd_esc[j++] = L'%';
+    }
+    cmd_esc[j] = 0;
+    sdn = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (sdn > 0 && sdn < MAX_PATH) {
+        _snwprintf(cmdexe, MAX_PATH + 16, L"%s\\cmd.exe", sysdir);
+        cmdexe[MAX_PATH + 15] = 0;
+    } else {
+        lstrcpynW(cmdexe, L"C:\\Windows\\System32\\cmd.exe", MAX_PATH + 16);
     }
     ZeroMemory(&si, sizeof si); si.cb = sizeof si;
     ZeroMemory(&pi, sizeof pi);
-    _snwprintf(cmd, 2 * MAX_PATH + 64, L"/c ping -n 3 127.0.0.1 >nul & \"%s\"", cmd8);
-    if (!CreateProcessW(L"C:\\Windows\\System32\\cmd.exe", cmd, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+    _snwprintf(cmd, sizeof cmd / sizeof cmd[0],
+               L"cmd.exe /c ping -n 3 127.0.0.1 >nul & \"%s\" & del /q \"%s\"",
+               cmd_esc, cmd_esc);
+    cmd[sizeof cmd / sizeof cmd[0] - 1] = 0;
+    if (!CreateProcessW(cmdexe, cmd, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        DeleteFileW(cmdf);
         return 0;
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return 1;
@@ -3435,6 +3474,7 @@ static void DlgSyncBars(void) {
 }
 
 static void ReadBarsToSettings(void) {
+    if (g_ecs_ready) EnterCriticalSection(&g_ecs);
     if (g_s.mode == MODE_PAPER) {
         g_s.intensity = TbVal(g_tb_intensity);
         g_s.warmth    = TbVal(g_tb_warmth);
@@ -3447,7 +3487,10 @@ static void ReadBarsToSettings(void) {
         g_s.dither    = TbVal(g_tb_dither);
     }
     ClampSettings();
+    if (g_ecs_ready) LeaveCriticalSection(&g_ecs);
 }
+
+static int g_dirty_save;
 
 /* Check the mode radio and keep BOTH radios tab stops. Windows' radio-group
  * management moves the group's single tab stop onto the checked button, so a
@@ -3603,6 +3646,7 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * pending snapshots, rather than dropping updates while busy. */
         ReadBarsToSettings();
         UpdateVals(hwnd);
+        g_dirty_save = 1;
         if (g_s.mode == MODE_PAPER && g_s.master)
             RequestPaperPreview();
         else if (g_s.mode == MODE_EINK && g_s.master)
@@ -3615,6 +3659,7 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_DEBOUNCE) {
             KillTimer(hwnd, TIMER_DEBOUNCE);
+            g_dirty_save = 0;
             ReadBarsToSettings();
             SaveSettings();
             if (g_s.mode == MODE_PAPER && g_s.master)
@@ -3645,6 +3690,8 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
                 ActivateMode(mode);   /* turns the effect on, saves, repaints */
+            } else if (mode == MODE_PAPER && !g_s.master) {
+                ActivateMode(MODE_PAPER);   /* match tray IDM_PAPER */
             }
             SyncModeRadios(hwnd, mode == MODE_PAPER ? 114 : 115);
         } else if (LOWORD(wp) == 118) {
@@ -3662,15 +3709,16 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (LOWORD(wp) == 117) {
             StartUpdateCheck(1);
         } else if (LOWORD(wp) == IDCANCEL) {
-            SendMessageW(hwnd, WM_TIMER, TIMER_DEBOUNCE, 0);
+            if (g_dirty_save) SendMessageW(hwnd, WM_TIMER, TIMER_DEBOUNCE, 0);
             DestroyWindow(hwnd);
         }
         return 0;
     case WM_CLOSE:
-        SendMessageW(hwnd, WM_TIMER, TIMER_DEBOUNCE, 0);
+        if (g_dirty_save) SendMessageW(hwnd, WM_TIMER, TIMER_DEBOUNCE, 0);
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        g_dirty_save = 0;
         g_dlg = NULL;
         return 0;
     }
@@ -3758,7 +3806,7 @@ static void SetMaster(int on) {
 static void SetMode(int mode) {
     if (g_s.mode == mode) return;
     g_s.mode = mode;
-    if (mode == MODE_EINK)
+    if (g_s.master && mode == MODE_EINK)
         EinkBuffersRestart();
     SaveSettings();
     {
@@ -3854,9 +3902,11 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(hwnd, TIMER_UPD, 3600000, NULL);
             StartUpdateCheck(0);
         } else if (wp == TIMER_TICK) {
-            Housekeeping();
-            if (g_s.master && g_s.mode == MODE_EINK)
-                EinkTick();
+            if (g_s.master) {
+                Housekeeping();
+                if (g_s.mode == MODE_EINK)
+                    EinkTick();
+            }
         }
         return 0;
     case WM_HOTKEY:
@@ -3901,11 +3951,13 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (cd && cd->dwData == CMD_SYNC && cd->cbData == sizeof(SETTINGS)) {
             int own_autostart = g_s.autostart;   /* derived from THIS exe's path
              * against the Run key; a sender at another path cannot know it */
+            if (g_ecs_ready) EnterCriticalSection(&g_ecs);
             g_s = *(SETTINGS *)cd->lpData;
             if (g_s.autostart < 0) g_s.autostart = own_autostart;
             ClampSettings();
+            if (g_ecs_ready) LeaveCriticalSection(&g_ecs);
             SaveSettings();
-            if (g_s.mode == MODE_EINK)
+            if (g_s.master && g_s.mode == MODE_EINK)
                 EinkBuffersRestart();
             RepaintAll();
             {
@@ -3931,7 +3983,7 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_PAPER:     ActivateMode(MODE_PAPER); break;
         case IDM_EINK:
             if (g_s.mode != MODE_EINK) {
-                if (!ConfirmEink(hwnd))
+                if (!ConfirmEink(LiveDlg()))
                     break;
             }
             ActivateMode(MODE_EINK);
@@ -4004,13 +4056,18 @@ static int SetKeyValue(SETTINGS *s, const WCHAR *arg) {
     if (!eq || eq - arg >= 64) return 0;
     wcsncpy(key, arg, (size_t)(eq - arg));
     key[eq - arg] = 0;
-    {   /* a malformed --set value must be refused, not become a silent 0 */
+    {   /* a malformed --set value must be refused, not become a silent 0,
+         * and values beyond INT_MAX must fail just like linux/paper_core.h */
         const WCHAR *p = eq + 1;
+        unsigned long n;
         if (!*p) return 0;
         for (; *p; p++)
             if (*p < L'0' || *p > L'9') return 0;
+        errno = 0;
+        n = wcstoul(eq + 1, NULL, 10);
+        if (errno || n > (unsigned long)INT_MAX) return 0;
+        v = (int)n;
     }
-    v = _wtoi(eq + 1);
     if (!_wcsicmp(key, L"intensity")) s->intensity = v;
     else if (!_wcsicmp(key, L"warmth")) s->warmth = v;
     else if (!_wcsicmp(key, L"grain")) s->grain = v;
@@ -4032,17 +4089,20 @@ static int SetKeyValue(SETTINGS *s, const WCHAR *arg) {
     return 1;
 }
 
-static void ApplySets(SETTINGS *s) {
-    int i;
+static int ApplySets(SETTINGS *s) {
+    int i, bad = 0;
     g_autostart_set = 0;
     for (i = 0; i < g_nsets; i++) {
         WCHAR buf[80];
         wcsncpy(buf, g_sets[i], 79);
         buf[79] = 0;
-        if (!SetKeyValue(s, buf))
+        if (!SetKeyValue(s, buf)) {
             L("ignoring unknown or malformed --set entry: %S", buf);
+            bad++;
+        }
     }
     ClampSettingsOf(s);
+    return bad;
 }
 
 static int SendToRunning(void) {
@@ -4090,6 +4150,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdline, int show) {
     int argc = 0;
     LPWSTR *argv;
 
+    int set_bad_cli = 0;
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         for (i = 1; i < argc; i++) {
@@ -4115,6 +4176,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdline, int show) {
                 if (g_nsets < 16)
                     wcsncpy(g_sets[g_nsets++],
                             !_wcsicmp(argv[i], L"on") ? L"share=1" : L"share=0", 79);
+                else set_bad_cli = 1;
             } else if (!_wcsicmp(argv[i], L"--toggle")) g_cmd = CMD_TOGGLE;
             else if (!_wcsicmp(argv[i], L"--on"))     g_cmd = CMD_ON;
             else if (!_wcsicmp(argv[i], L"--off"))    g_cmd = CMD_OFF;
@@ -4122,14 +4184,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdline, int show) {
             else if (!_wcsicmp(argv[i], L"--eink"))   g_cmd = CMD_EINK;
             else if (!_wcsicmp(argv[i], L"--settings")) g_cmd = CMD_SETTINGS;
             else if (!_wcsicmp(argv[i], L"--quit"))   g_cmd = CMD_QUIT;
-            else if (!_wcsicmp(argv[i], L"--set") && i + 1 < argc) {
-                i++;
-                while (i < argc && g_nsets < 16 && wcschr(argv[i], L'=')) {
+            else if (!_wcsicmp(argv[i], L"--set")) {
+                int added = 0;
+                while (i + 1 < argc && argv[i + 1][0] != L'-') {
+                    i++;
+                    if (g_nsets >= 16 || wcslen(argv[i]) >= 80) {
+                        L("--set refused: batch limit (16) or length limit (79) exceeded at %S", argv[i]);
+                        set_bad_cli = 1;
+                        continue;
+                    }
                     wcsncpy(g_sets[g_nsets++], argv[i], 79);
                     g_sets[g_nsets - 1][79] = 0;
-                    i++;
+                    added++;
                 }
-                i--;
+                if (!added) {
+                    L("--set needs at least one key=value pair");
+                    set_bad_cli = 1;
+                }
             } else {
                 L("ignoring unknown argument: %S", argv[i]);
             }
@@ -4138,22 +4209,34 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdline, int show) {
     }
 
     if (g_dump_tex[0] || g_dump_eink[0]) {
+        int ok;
         LoadSettings();
         if (g_nsets)
             ApplySets(&g_s);
+        if (g_dump_w <= 0 || g_dump_h <= 0 || g_dump_w > 16384 || g_dump_h > 16384) {
+            L("dump size out of range: %dx%d", g_dump_w, g_dump_h);
+            if (g_log) fclose(g_log);
+            return 2;
+        }
+        if (g_dump_tex[0] && (g_dump_bg < 0 || g_dump_bg > 255)) {
+            L("dump bg out of range: %d (expected 0-255)", g_dump_bg);
+            if (g_log) fclose(g_log);
+            return 2;
+        }
         L("dump path: nsets=%d intensity=%d warmth=%d grain=%d fibre=%d blotch=%d",
           g_nsets, g_s.intensity, g_s.warmth, g_s.grain, g_s.fibre, g_s.blotch);
-        if (g_dump_tex[0]) {
-            char p[512];
-            WideCharToMultiByte(CP_UTF8, 0, g_dump_tex, -1, p, sizeof p, NULL, NULL);
-            DumpPaper(p, g_dump_w, g_dump_h);
-        } else {
-            char p[512];
-            WideCharToMultiByte(CP_UTF8, 0, g_dump_eink, -1, p, sizeof p, NULL, NULL);
-            DumpEink(p, g_dump_w, g_dump_h);
-        }
+        if (g_dump_tex[0])
+            ok = DumpPaper(g_dump_tex, g_dump_w, g_dump_h);
+        else
+            ok = DumpEink(g_dump_eink, g_dump_w, g_dump_h);
+        if (!ok) L("dump write failed");
         if (g_log) fclose(g_log);
-        return 0;
+        return ok ? 0 : 1;
+    }
+
+    if (set_bad_cli) {
+        if (g_log) fclose(g_log);
+        return 2;
     }
 
     /* a completed self-update leaves the previous exe as .old - sweep it */
@@ -4182,7 +4265,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdline, int show) {
         LoadSettings();                       /* registry mirrors the live app */
         if (g_nsets) {
             g_cli_settings = g_s;
-            ApplySets(&g_cli_settings);
+            if (ApplySets(&g_cli_settings) > 0 && !g_has_set && !g_cmd) {
+                L("send: all --set entries refused");
+                if (g_log) fclose(g_log);
+                CloseHandle(mutex);
+                return 2;
+            }
             /* autostart is path-derived on whichever exe reads the registry:
              * a sender at another path cannot know the installed copy's truth,
              * so it is only sent when an entry actually parsed (-1 = keep ours) */
@@ -4192,9 +4280,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdline, int show) {
         if (!SendToRunning()) {
             L("send: command not delivered");
             if (g_log) fclose(g_log);
+            CloseHandle(mutex);
             return 2;   /* nonzero: the caller's command was dropped */
         }
         if (g_log) fclose(g_log);
+        CloseHandle(mutex);
         return 0;
     }
 

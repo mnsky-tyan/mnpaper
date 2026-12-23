@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,7 +196,7 @@ static int ConfigFormat(const SETTINGS *s, FILE *f) {
  * blank line or a comment, and -1 when the key or value was refused. */
 static int ConfigParseLine(SETTINGS *s, char *line, int *stamped) {
     char *nl = line + strlen(line);
-    if (nl > line && nl[-1] == '\n') nl[-1] = 0;
+    while (nl > line && (nl[-1] == '\n' || nl[-1] == '\r')) *--nl = 0;
     if (line[0] == '#' || line[0] == 0) return 0;
     if (!strncasecmp(line, "cfgver=", 7)) *stamped = 1;
     return SetKeyValue(s, line) ? 1 : -1;
@@ -253,8 +254,11 @@ static float vnoise(float x, float y, int p, int seed) {
     int xa, ya, xb, yb;
     fx = fx * fx * (3.f - 2.f * fx);
     fy = fy * fy * (3.f - 2.f * fy);
-    xa = ((x0 % p) + p) % p; ya = ((y0 % p) + p) % p;
-    xb = (xa + 1) % p;         yb = (ya + 1) % p;
+    /* p is always a power of two (from NextPow2, doubled per octave), so
+     * masking wraps negative coordinates identically to ((x0 % p) + p) % p. */
+    int mask = p - 1;
+    xa = x0 & mask; ya = y0 & mask;
+    xb = (xa + 1) & mask; yb = (ya + 1) & mask;
     v00 = lh(xa, ya, seed) * R32; v10 = lh(xb, ya, seed) * R32;
     v01 = lh(xa, yb, seed) * R32; v11 = lh(xb, yb, seed) * R32;
     a = v00 + (v10 - v00) * fx;
@@ -419,9 +423,19 @@ static void PaperPixel(unsigned char *out, int x, int y, const PAPERPARAMS *p) {
 
 /* Uncancellable full bake: epoch == NULL means nothing can cancel us (the
  * dump path).  Returns 0 only when a cancel was requested. */
-typedef struct { volatile int stop; } PAPERCANCEL;   /* portable stand-in for
-                                             * the Windows interlocked flags */
-static int PaperCancelledOf(const PAPERCANCEL *c) { return c && c->stop; }
+typedef struct {
+    atomic_int stop;
+    const atomic_int *stop_ext;
+    const atomic_int *gen;
+    int want_gen;
+} PAPERCANCEL;   /* portable stand-in for the Windows interlocked flags */
+static int PaperCancelledOf(const PAPERCANCEL *c) {
+    if (!c) return 0;
+    if (atomic_load_explicit(&c->stop, memory_order_relaxed)) return 1;
+    if (c->stop_ext && atomic_load_explicit(c->stop_ext, memory_order_relaxed)) return 1;
+    if (c->gen && atomic_load_explicit(c->gen, memory_order_relaxed) != c->want_gen) return 1;
+    return 0;
+}
 
 static int BuildPaperFull(unsigned char *px, int w, int h, float fs,
                           const SETTINGS *sp, const PAPERCANCEL *cancel) {

@@ -56,10 +56,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,8 +138,9 @@ static double NowMs(void) {
 /* ------------------------------------------------------------- settings --- */
 
 static SETTINGS g_s;
-static int g_settings_gen = 1;   /* bumped on every applied change: results
-                                  * baked from an older generation are dropped */
+static atomic_int g_settings_gen = 1;  /* bumped on every applied change:
+                                        * stale bakes cancel row-wise and drop */
+static int g_cfg_existed;
 
 static const char *ConfigDir(void) {
     static char dir[512];
@@ -170,6 +173,7 @@ static int ConfigWrite(const SETTINGS *s) {
     f = fopen(tmp, "w");
     if (!f) return 0;
     if (ConfigFormat(s, f) < 0) { fclose(f); unlink(tmp); return 0; }
+    if (fflush(f) || fsync(fileno(f))) { fclose(f); unlink(tmp); return 0; }
     if (fclose(f)) { unlink(tmp); return 0; }
     if (rename(tmp, path)) { unlink(tmp); return 0; }
     return 1;
@@ -179,20 +183,25 @@ static void AutostartSyncFromDisk(void);   /* defined with the autostart code */
 
 static void LoadSettings(void) {
     FILE *f;
-    char line[256];
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
     int loaded = 0, stamped = 0, migrated;
     const char *path;
     g_s = PaperDefaultSettings();
+    g_cfg_existed = 0;
     path = ConfigPath();
     if (!path) return;
     f = fopen(path, "r");
     if (!f) return;
-    while (fgets(line, sizeof line, f)) {
+    g_cfg_existed = 1;
+    while ((n = getline(&line, &cap, f)) > 0) {
         int r = ConfigParseLine(&g_s, line, &stamped);
         if (r < 0)
             L("config: ignoring unknown or malformed line: %s", line);
         else if (r > 0) loaded++;
     }
+    free(line);
     fclose(f);
     migrated = MigrateSettings(&g_s, stamped);
     if (migrated)
@@ -364,7 +373,7 @@ static int ApplyAutostart(void) {
             "X-KDE-autostart-enabled=true\n"
             "X-Mnpaper-Exe=%s\n",
             quoted, exe);
-        if (fclose(f) || rename(tmp, path)) {
+        if (fflush(f) || fsync(fileno(f)) || fclose(f) || rename(tmp, path)) {
             unlink(tmp);
             L("autostart: could not install %s (errno %d)", path, errno);
             return 0;
@@ -421,13 +430,14 @@ static volatile sig_atomic_t g_quit;
 /* ---- bake worker: one thread, one job at a time, results over a pipe ----
  * Same shape as the Windows build's PaperWorker/PostMessage(WM_APP_PAPER):
  * the UI thread never runs the noise loops, the worker never touches the
- * compositor.  A settings change does not abort an in-flight bake (the
- * Windows build cancels row-wise); the stale result is simply dropped at
- * present time by its generation number, at the cost of one wasted bake. */
+ * compositor.  A settings change cancels an in-flight bake row-wise via
+ * atomic g_settings_gen, and stale results are dropped at present time. */
 
-struct JOB { int used; int idx, w, h, gen; float fs; SETTINGS s; };
+struct JOB { int used; int idx, w, h, gen; uint64_t oid; float fs; SETTINGS s; };
 static struct JOB g_job[MAX_MON];
 static int g_baking[MAX_MON];          /* gen the worker is baking now, 0 = idle */
+static uint64_t g_baking_oid[MAX_MON]; /* output instance owning g_baking[idx] */
+static uint64_t g_next_oid = 1;
 
 static pthread_mutex_t g_wlock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_wake  = PTHREAD_COND_INITIALIZER;
@@ -440,6 +450,7 @@ static int g_pipe[2] = { -1, -1 };     /* worker -> event loop "done" ping */
 
 struct RESULT {
     int idx, w, h, gen;
+    uint64_t oid;
     float fs;                          /* the sampling scale it was baked at */
     double build_ms;
     unsigned char *px;                 /* worker-malloc'd; main thread copies
@@ -447,19 +458,18 @@ struct RESULT {
 };
 #define RESULTQ 32
 static struct RESULT g_results[RESULTQ];
-static int g_nresults;
+static int g_res_head, g_res_tail, g_nresults;
 
 static void WorkerKick(void) { pthread_cond_broadcast(&g_wake); }
 
 /* Return an output's in-flight marker to idle - but only while it still
- * names the job that just finished: the worker may already be baking a
- * newer generation for that output, and wiping its marker would let
- * QueueBake enqueue a duplicate of the bake in flight.  Shared by every
- * path that ends a bake, so a job that delivers no result cannot strand
- * the marker either. */
-static void BakeIdle(int idx, int gen) {
+ * names the exact output instance and job that just finished. */
+static void BakeIdle(int idx, uint64_t oid, int gen) {
     pthread_mutex_lock(&g_wlock);
-    if (g_baking[idx] == gen) g_baking[idx] = 0;
+    if (g_baking[idx] == gen && g_baking_oid[idx] == oid) {
+        g_baking[idx] = 0;
+        g_baking_oid[idx] = 0;
+    }
     pthread_mutex_unlock(&g_wlock);
 }
 
@@ -469,7 +479,7 @@ static void *WorkerMain(void *unused) {
     for (;;) {
         struct JOB job;
         int i = -1, found = 0;
-        while (!g_wcancel.stop) {
+        while (!atomic_load_explicit(&g_wcancel.stop, memory_order_relaxed)) {
             int k;
             for (k = 0; k < MAX_MON; k++)
                 if (g_job[k].used) break;
@@ -480,22 +490,32 @@ static void *WorkerMain(void *unused) {
         job = g_job[i];
         memset(&g_job[i], 0, sizeof g_job[i]);
         g_baking[i] = job.gen;
+        g_baking_oid[i] = job.oid;
         pthread_mutex_unlock(&g_wlock);
 
         {
-            size_t bytes = (size_t)job.w * job.h * 4;
+            size_t bytes = (size_t)job.w * (size_t)job.h * 4u;
             unsigned char *px = malloc(bytes ? bytes : 4);
             double began = NowMs();
-            int built = px && BuildPaperFull(px, job.w, job.h, job.fs, &job.s, &g_wcancel);
+            PAPERCANCEL jc;
+            int built;
+            memset(&jc, 0, sizeof jc);
+            jc.stop_ext = &g_wcancel.stop;
+            jc.gen = &g_settings_gen;
+            jc.want_gen = job.gen;
+            built = px && BuildPaperFull(px, job.w, job.h, job.fs, &job.s, &jc);
             if (built) {
                 struct RESULT r;
                 r.idx = job.idx; r.w = job.w; r.h = job.h; r.gen = job.gen;
+                r.oid = job.oid;
                 r.fs = job.fs;
                 r.build_ms = NowMs() - began;
                 r.px = px;
                 pthread_mutex_lock(&g_wlock);
                 if (g_nresults < RESULTQ) {
-                    g_results[g_nresults++] = r;
+                    g_results[g_res_tail] = r;
+                    g_res_tail = (g_res_tail + 1) % RESULTQ;
+                    g_nresults++;
                     r.px = NULL;
                 }
                 pthread_mutex_unlock(&g_wlock);
@@ -503,7 +523,7 @@ static void *WorkerMain(void *unused) {
                                              * happen at RESULTQ 32 */
                     L("worker: result queue full, dropped bake for output %d", r.idx);
                     free(r.px);
-                    BakeIdle(job.idx, job.gen);
+                    BakeIdle(job.idx, job.oid, job.gen);
                 } else if (write(g_pipe[1], "r", 1) < 0 && errno != EAGAIN) {
                     /* the loop always drains; a full pipe just means the
                      * main thread is momentarily busy */
@@ -513,7 +533,7 @@ static void *WorkerMain(void *unused) {
                     L("worker: out of memory baking output %d (%dx%d) - bake dropped",
                       job.idx, job.w, job.h);
                 free(px);
-                BakeIdle(job.idx, job.gen);
+                BakeIdle(job.idx, job.oid, job.gen);
             }
         }
         pthread_mutex_lock(&g_wlock);
@@ -524,7 +544,7 @@ static void *WorkerMain(void *unused) {
 
 static void WorkerStop(void) {
     pthread_mutex_lock(&g_wlock);
-    g_wcancel.stop = 1;
+    atomic_store_explicit(&g_wcancel.stop, 1, memory_order_relaxed);
     pthread_cond_broadcast(&g_wake);
     pthread_mutex_unlock(&g_wlock);
     if (g_worker_on) pthread_join(g_worker, NULL);
@@ -559,6 +579,7 @@ struct RETIRED {
 
 struct OUT {
     int idx;                            /* slot in g_ov */
+    uint64_t oid;                       /* unique monotonic instance id */
     uint32_t global_name;
     struct wl_output *wl;
     int wl_gone;                        /* output global removed: never reuse */
@@ -847,10 +868,15 @@ static void BufferResize(struct OUT *o, int lw, int lh, int scale) {
 
     BufferGeometry(o, lw, lh, scale, &bscale, &bw, &bh);
 
+    if (bw <= 0 || bh <= 0 || (size_t)bw > (size_t)INT32_MAX / 12u / (size_t)bh) {
+        L("output %d: buffer size %dx%d out of range - skipped", o->idx, bw, bh);
+        return;
+    }
+
     if (o->tex[0] && o->tex[1] && o->hbuf && o->lw == lw && o->lh == lh &&
         o->bscale == bscale && o->w == bw && o->h == bh) return;
 
-    bytes = (size_t)bw * bh * 4;
+    bytes = (size_t)bw * (size_t)bh * 4u;
     fd = ShmFdFor(bytes * 3);
     if (fd < 0) {
         L("output %d: shm allocation for %dx%d failed - output left untextured",
@@ -933,31 +959,34 @@ static void AttachCurrentBuffer(struct OUT *o) {
 
 /* Queue one bake for this output's current buffer geometry (deduped). */
 static void QueueBake(struct OUT *o) {
+    int cur_gen = atomic_load_explicit(&g_settings_gen, memory_order_relaxed);
     /* Neither visible nor master is required: a bake landing while hidden
      * fills a texture buffer without attaching it, so the next show is
      * instant.  Requiring master here made the "armed while hidden" promise
      * false - hidden outputs simply never baked. */
     if (!o->tex[0] || !o->configured) return;
-    if (o->baked_gen == g_settings_gen) return;   /* this exact paper is ready */
+    if (o->baked_gen == cur_gen) return;   /* this exact paper is ready */
     pthread_mutex_lock(&g_wlock);
     if (g_job[o->idx].used) {
+        g_job[o->idx].oid = o->oid;
         g_job[o->idx].w = o->w;
         g_job[o->idx].h = o->h;
-        g_job[o->idx].gen = g_settings_gen;
+        g_job[o->idx].gen = cur_gen;
         g_job[o->idx].fs = SurfaceFs(o);
         g_job[o->idx].s = g_s;
         pthread_mutex_unlock(&g_wlock);
         return;
     }
-    if (g_baking[o->idx] == g_settings_gen) {
+    if (g_baking[o->idx] == cur_gen && g_baking_oid[o->idx] == o->oid) {
         pthread_mutex_unlock(&g_wlock);   /* already in flight */
         return;
     }
     g_job[o->idx].used = 1;
     g_job[o->idx].idx = o->idx;
+    g_job[o->idx].oid = o->oid;
     g_job[o->idx].w = o->w;
     g_job[o->idx].h = o->h;
-    g_job[o->idx].gen = g_settings_gen;
+    g_job[o->idx].gen = cur_gen;
     g_job[o->idx].fs = SurfaceFs(o);
     g_job[o->idx].s = g_s;
     pthread_mutex_unlock(&g_wlock);
@@ -1112,6 +1141,10 @@ static void LayerConfigure(void *data, struct zwlr_layer_surface_v1 *ls,
     struct OUT *o = data;
     (void)ls;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (!w || !h) {
+        L("output %d: ignoring zero-sized configure %ux%u", o->idx, w, h);
+        return;
+    }
     o->configured = 1;
     RescaleAndPresent(o, (int)w, (int)h);
 }
@@ -1216,8 +1249,12 @@ static void OutTeardown(struct OUT *o) {
     o->active_tex = -1;
     o->baked_gen = 0;
     pthread_mutex_lock(&g_wlock);
-    memset(&g_job[o->idx], 0, sizeof g_job[o->idx]);
-    g_baking[o->idx] = 0;
+    if (g_job[o->idx].oid == o->oid)
+        memset(&g_job[o->idx], 0, sizeof g_job[o->idx]);
+    if (g_baking_oid[o->idx] == o->oid) {
+        g_baking[o->idx] = 0;
+        g_baking_oid[o->idx] = 0;
+    }
     pthread_mutex_unlock(&g_wlock);
     o->teardown = 1;
     FlushRetired(o);              /* frees o itself once nothing is outstanding */
@@ -1269,6 +1306,13 @@ static void OutSurfaceInitAll(void) {
         if (g_ov[i]) LayerSurfaceInit(g_ov[i]);
 }
 
+static int LiveOutputCount(void) {
+    int i, n = 0;
+    for (i = 0; i < MAX_MON; i++)
+        if (g_ov[i]) n++;
+    return n;
+}
+
 static void OutCreate(struct wl_output *wl, uint32_t name) {
     struct OUT *o;
     int slot = -1, i;
@@ -1282,6 +1326,7 @@ static void OutCreate(struct wl_output *wl, uint32_t name) {
     o = calloc(1, sizeof *o);
     if (!o) return;
     o->idx = slot;
+    o->oid = g_next_oid++;
     o->wl = wl;
     o->global_name = name;
     o->fd = -1;
@@ -1398,17 +1443,18 @@ static void ApplySettings(int save) {
      * toggling only shows/hides the strips over the same DIB). */
     dirty = memcmp(tex, last_tex, sizeof tex) != 0;
     if (dirty) {
+        int new_gen;
         memcpy(last_tex, tex, sizeof tex);
-        g_settings_gen++;
+        new_gen = atomic_fetch_add_explicit(&g_settings_gen, 1, memory_order_release) + 1;
         L("settings: gen %d (intensity %d warmth %d grain %d fibre %d blotch %d)",
-          g_settings_gen, g_s.intensity, g_s.warmth, g_s.grain, g_s.fibre,
+          new_gen, g_s.intensity, g_s.warmth, g_s.grain, g_s.fibre,
           g_s.blotch);
         pthread_mutex_lock(&g_wlock);
         /* re-stamp queued jobs with the new generation and settings: one
          * bake per change, never a stale one */
         for (i = 0; i < MAX_MON; i++)
             if (g_job[i].used) {
-                g_job[i].gen = g_settings_gen;
+                g_job[i].gen = new_gen;
                 g_job[i].s = g_s;
             }
         pthread_mutex_unlock(&g_wlock);
@@ -1456,7 +1502,16 @@ static void MenuToggleAutostart(void) { g_s.autostart = !g_s.autostart; ApplySet
 static void MenuQuit(void)            { g_quit = 1; }
 static void MenuEditConfig(void) {
     const char *path = ConfigPath();
-    pid_t pid = fork();
+    pid_t pid;
+    if (!path || !*path) {
+        L("tray: cannot determine settings path for editor");
+        return;
+    }
+    pid = fork();
+    if (pid < 0) {
+        L("tray: fork failed opening settings file (errno %d)", errno);
+        return;
+    }
     if (pid == 0) {
         sigset_t none;
         sigemptyset(&none);
@@ -1464,10 +1519,10 @@ static void MenuEditConfig(void) {
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
         setsid();
-        execlp("xdg-open", "xdg-open", path ? path : "", (char *)NULL);
+        execlp("xdg-open", "xdg-open", path, (char *)NULL);
         _exit(127);
     }
-    /* fire and forget: SIGCHLD is ignored while the tray runs, no zombie */
+    /* fire and forget: SIGCHLD is ignored, no zombie */
 }
 static int MenuQueryMaster(void)      { return g_s.master; }
 static int MenuQueryIntensity(void)   { return g_s.intensity; }
@@ -1593,13 +1648,23 @@ static void IpcSend(struct IPC *c, const char *fmt, ...) {
     n = vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     if (n > 0) {
+        size_t total, sent = 0;
+        int waited_ms = 0;
         if ((size_t)n >= sizeof buf) {
             n = (int)sizeof buf - 1;
             buf[n - 1] = '\n';       /* a truncated reply must stay one line */
         }
-        {
-            ssize_t ignored = write(c->fd, buf, (size_t)n);
-            (void)ignored;
+        total = (size_t)n;
+        while (sent < total) {
+            ssize_t w = write(c->fd, buf + sent, total - sent);
+            if (w > 0) { sent += (size_t)w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && waited_ms < 500) {
+                struct pollfd pf = { c->fd, POLLOUT, 0 };
+                int pr = poll(&pf, 1, 50);
+                if (pr >= 0) { waited_ms += 50; continue; }
+            }
+            break;
         }
     }
 }
@@ -1701,14 +1766,15 @@ static int IpcReadable(struct IPC *c) {   /* returns 0 when closed */
         c->len += (size_t)n;
         c->buf[c->len] = 0;
         {
-            char *p = c->buf, *nl;
-            while ((nl = strchr(p, '\n'))) {
+            char *p = c->buf, *end = c->buf + c->len, *nl;
+            while ((nl = memchr(p, '\n', (size_t)(end - p)))) {
                 *nl = 0;
                 IpcCommand(c, p);
                 p = nl + 1;
             }
-            memmove(c->buf, p, strlen(p) + 1);
-            c->len = strlen(c->buf);
+            c->len = (size_t)(end - p);
+            memmove(c->buf, p, c->len);
+            c->buf[c->len] = 0;
         }
     }
 bye:
@@ -1867,11 +1933,14 @@ static void WorkerResultsReady(void) {
         int stale = 1;
         pthread_mutex_lock(&g_wlock);
         if (!g_nresults) { pthread_mutex_unlock(&g_wlock); break; }
-        r = g_results[--g_nresults];
+        r = g_results[g_res_head];
+        g_res_head = (g_res_head + 1) % RESULTQ;
+        g_nresults--;
         pthread_mutex_unlock(&g_wlock);
         o = (r.idx >= 0 && r.idx < MAX_MON) ? g_ov[r.idx] : NULL;
-        if (o && o->configured && o->tex[0] && r.gen == g_settings_gen &&
-            r.w == o->w && r.h == o->h && r.fs == SurfaceFs(o)) {
+        if (o && o->oid == r.oid && o->configured && o->tex[0] &&
+            r.gen == g_settings_gen && r.w == o->w && r.h == o->h &&
+            r.fs == SurfaceFs(o)) {
             stale = 0;
             PresentBake(o, r.px);
             L("output %d: baked %dx%d in %.0f ms%s", r.idx, r.w, r.h,
@@ -1880,11 +1949,11 @@ static void WorkerResultsReady(void) {
               o->attached == HALF_TEX ? "" : " (hidden, armed)");
         }
         if (r.idx >= 0 && r.idx < MAX_MON)
-            BakeIdle(r.idx, r.gen);
+            BakeIdle(r.idx, r.oid, r.gen);
         if (stale) {
             /* A settings change, a resize or a scale change beat this bake.
              * Never a silent gap: re-queue deduped so the output converges. */
-            if (o) {
+            if (o && o->oid == r.oid) {
                 L("output %d: stale bake dropped (gen %d vs %d, %dx%d at "
                   "%.2fx vs %dx%d at %.2fx) - re-queued",
                   r.idx, r.gen, g_settings_gen, r.w, r.h, (double)r.fs,
@@ -1899,6 +1968,17 @@ static void WorkerResultsReady(void) {
 }
 
 /* ------------------------------------------------------------------ main --- */
+
+static int ParseStrictInt(const char *s, int *out) {
+    char *end = NULL;
+    long v;
+    if (!s || !*s) return 0;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) return 0;
+    *out = (int)v;
+    return 1;
+}
 
 static void Usage(void) {
     fprintf(stderr,
@@ -1935,15 +2015,21 @@ int main(int argc, char **argv) {
             }
             L("=== mnpaper (wayland) start ===");
         } else if (!strcmp(argv[i], "--dump-tex")) {
+            const char *ws, *hs, *bs = NULL;
             if (i + 3 >= argc) {
                 L("--dump-tex needs an output file, a width and a height");
                 Usage();
                 return 2;
             }
             snprintf(dump_tex, sizeof dump_tex, "%s", argv[++i]);
-            dump_w = atoi(argv[++i]);
-            dump_h = atoi(argv[++i]);
-            if (i + 1 < argc && argv[i + 1][0] != '-') dump_bg = atoi(argv[++i]);
+            ws = argv[++i];
+            hs = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != '-') bs = argv[++i];
+            if (!ParseStrictInt(ws, &dump_w) || !ParseStrictInt(hs, &dump_h) ||
+                (bs && !ParseStrictInt(bs, &dump_bg))) {
+                L("--dump-tex size/bg must be integers");
+                return 2;
+            }
         } else if (!strcmp(argv[i], "--set")) {
             set_seen = 1;
             if (i + 1 >= argc || argv[i + 1][0] == '-') bare_set = 1;
@@ -2027,9 +2113,13 @@ int main(int argc, char **argv) {
         if (!px) { L("out of memory"); return 2; }
         BuildPaperFull(px, dump_w, dump_h, 1.f, &g_s, NULL);
         CompositeOver(px, dump_w, dump_h, dump_bg);
-        if (!DumpBmp(dump_tex, px, dump_w, dump_h)) L("dump write failed: %s", dump_tex);
-        else L("dump: %s (%dx%d, bg %d, mode %s)", dump_tex, dump_w, dump_h, dump_bg,
-               "paper");   /* e-ink is not implemented; never claim otherwise */
+        if (!DumpBmp(dump_tex, px, dump_w, dump_h)) {
+            L("dump write failed: %s", dump_tex);
+            free(px);
+            return 1;
+        }
+        L("dump: %s (%dx%d, bg %d, mode %s)", dump_tex, dump_w, dump_h, dump_bg,
+          "paper");   /* e-ink is not implemented; never claim otherwise */
         free(px);
         return 0;
     }
@@ -2099,7 +2189,7 @@ int main(int argc, char **argv) {
      * their surfaces now that every global they need is bound */
     OutSurfaceInitAll();
     wl_display_roundtrip(g_dpy);            /* outputs finish their geometry */
-    if (!g_nov) {
+    if (!LiveOutputCount()) {
         L("no outputs found - nothing to cover");
         return 1;
     }
@@ -2123,6 +2213,7 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
     /* SIGINT/SIGTERM through a signalfd: no async handler, the poll loop
      * below wakes up like any other fd and we exit cleanly */
     {
@@ -2138,7 +2229,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    ApplySettings(1);   /* stamps every queued job with the final generation */
+    ApplySettings(!g_cfg_existed);   /* write only on first run; stamps gen */
 
     /* worker starts last: any job queued by an early configure is baked at
      * the current generation, so startup costs exactly one bake per output */
@@ -2149,7 +2240,7 @@ int main(int argc, char **argv) {
     }
 
     L("mnpaper %s ready: master=%d mode=%s outputs=%d", APP_VERSION,
-      g_s.master, g_s.mode == MODE_PAPER ? "paper" : "eink", g_nov);
+      g_s.master, g_s.mode == MODE_PAPER ? "paper" : "eink", LiveOutputCount());
 
     tray_start(&g_traycb);   /* optional; fails soft on sessions without a tray */
 
@@ -2161,8 +2252,8 @@ int main(int argc, char **argv) {
         struct pollfd pfd[5 + IPC_MAX];   /* display, pipe, signalfd, socket,
                                            * tray, plus one slot per client */
         int n = 0, widx, pipeidx, sigidx, sockidx;
-        int pr, rc;
-        int i;
+        int pr, rc, fl;
+        int j;
 
         /* prepare_read fails only while events are already queued: drain them
          * and retry.  Bail out on a real error - retrying a dead display
@@ -2185,10 +2276,16 @@ int main(int argc, char **argv) {
             if (g_quit) break;           /* not prepared here either */
         }
         if (pr != 0) break;              /* nothing prepared: leave the loop */
-        wl_display_flush(g_dpy);
+        fl = wl_display_flush(g_dpy);
+        if (fl < 0 && errno != EAGAIN && errno != EINTR) {
+            wl_display_cancel_read(g_dpy);
+            L("wayland flush failed (errno %d) - exiting", errno);
+            break;
+        }
 
         widx = n;   pfd[n].fd = wl_display_get_fd(g_dpy);
-        pfd[n].events = POLLIN; pfd[n++].revents = 0;
+        pfd[n].events = (short)(POLLIN | (fl < 0 && errno == EAGAIN ? POLLOUT : 0));
+        pfd[n++].revents = 0;
         pipeidx = n; pfd[n].fd = g_pipe[0];
         pfd[n].events = POLLIN; pfd[n++].revents = 0;
         sigidx = n; pfd[n].fd = g_sig_fd;
@@ -2202,13 +2299,13 @@ int main(int argc, char **argv) {
             pfd[n].fd = tray_fd();
             pfd[n].events = tray_events(); pfd[n++].revents = 0;
         }
-        for (i = 0; i < IPC_MAX; i++)
-            if (g_ipc[i]) g_ipc[i]->pidx = -1;
-        for (i = 0; i < IPC_MAX && n < (int)(sizeof pfd / sizeof pfd[0]); i++)
-            if (g_ipc[i]) {
-                g_ipc[i]->pidx = n;   /* readiness is looked up through this,
+        for (j = 0; j < IPC_MAX; j++)
+            if (g_ipc[j]) g_ipc[j]->pidx = -1;
+        for (j = 0; j < IPC_MAX && n < (int)(sizeof pfd / sizeof pfd[0]); j++)
+            if (g_ipc[j]) {
+                g_ipc[j]->pidx = n;   /* readiness is looked up through this,
                                        * never by counting positions */
-                pfd[n].fd = g_ipc[i]->fd;
+                pfd[n].fd = g_ipc[j]->fd;
                 pfd[n].events = POLLIN;
                 pfd[n++].revents = 0;
             }
@@ -2231,6 +2328,15 @@ int main(int argc, char **argv) {
         } else {
             wl_display_cancel_read(g_dpy);
         }
+        if (pfd[widx].revents & (POLLHUP | POLLERR)) {
+            L("wayland compositor disconnected - exiting");
+            g_quit = 1;
+        } else if (pfd[widx].revents & POLLOUT) {
+            if (wl_display_flush(g_dpy) < 0 && errno != EAGAIN && errno != EINTR) {
+                L("wayland flush failed (errno %d) - exiting", errno);
+                g_quit = 1;
+            }
+        }
 
         if (pfd[pipeidx].revents & POLLIN) WorkerResultsReady();
         if (pfd[sigidx].revents & POLLIN) {
@@ -2241,11 +2347,11 @@ int main(int argc, char **argv) {
         }
         if (sockidx >= 0 && (pfd[sockidx].revents & POLLIN)) SockAccept();
         tray_process();   /* tray fd, dbus timeouts and menu actions */
-        for (i = 0; i < IPC_MAX; i++) {
-            if (!g_ipc[i] || g_ipc[i]->pidx < 0) continue;
-            if (pfd[g_ipc[i]->pidx].revents & (POLLIN | POLLHUP | POLLERR))
-                if (!IpcReadable(g_ipc[i])) {
-                    g_ipc[i] = NULL;   /* freed inside IpcReadable */
+        for (j = 0; j < IPC_MAX; j++) {
+            if (!g_ipc[j] || g_ipc[j]->pidx < 0) continue;
+            if (pfd[g_ipc[j]->pidx].revents & (POLLIN | POLLHUP | POLLERR))
+                if (!IpcReadable(g_ipc[j])) {
+                    g_ipc[j] = NULL;   /* freed inside IpcReadable */
                 }
         }
     }

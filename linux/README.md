@@ -241,18 +241,20 @@ it diffs cleanly and survives partial edits.
   generator (`linux/paper_core.h`) is shared with `mnPaper.c` and only the
   scale it is sampled at differs: this port passes the buffer/logical ratio so
   the texture is fixed to the surface, while Windows bakes its own pixels at 1.
-- **Two buffers, one mapping.** Each output has a shm pool holding a texture
-  half and an all-zero transparent half. Showing and hiding is a buffer swap,
-  never an unmap: KWin sends no new `configure` to an unmapped layer surface,
-  so an unmapped overlay could never come back. Swapping also makes a
+- **Three buffers, one mapping.** Each output has a shm pool holding two
+  texture buffers (`tex[0]`, `tex[1]`) and an all-zero transparent buffer
+  (`hbuf`). Showing and hiding is a buffer swap, never an unmap: KWin sends no
+  new `configure` to an unmapped layer surface, so an unmapped overlay could
+  never come back. Double-buffering lets live bakes write into the idle texture
+  slot while the compositor keeps the previous frame, and swapping makes a
   hide/show cycle free (no re-bake).
 - **Bakes are gated on `wl_buffer.release`.** The compositor owns a buffer's
   pixels from commit until release; writing into a buffer it may still be
   scanning is a use-after-free in the compositor. Every commit is counted
-  per half, and a half is neither written nor attached again until its
+  per buffer, and a buffer is neither written nor attached again until its
   release arrives - a bake that arrives early is parked and re-queued on the
   release event. A live resize retires the whole old buffer set and frees
-  its mapping once the compositor has released both halves.
+  its mapping once the compositor has released all three buffers.
 - **One bake per real change.** A generation counter advances only when
   texture parameters change, so toggling, `share` or `tbmode` never triggers
   a re-bake. In-flight duplicate bakes are suppressed, and a finished bake is
@@ -274,7 +276,7 @@ current default 0 keeps the full 2880x1800):
 | Idle CPU | **0 ticks per 10 s** (no repaints when nothing changes) |
 | One full bake | **~1.0 s** single-threaded, off the UI thread |
 | RAM, steady | **~40 MB** process (idle), **~58 MB** peak during a bake |
-| shm | **36 MiB** = two 2880x1646 buffers |
+| shm | **59.3 MiB** = three 2880x1800 buffers (~54 MiB at 2880x1646) |
 | Threads | 2 (UI + one bake worker) |
 
 The shm is double what the paper alone needs because of the transparent half

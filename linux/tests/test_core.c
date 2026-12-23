@@ -523,13 +523,19 @@ static void TestTextureIsScaleInvariant(void) {
         if (i == 0) { base = px; continue; }
         for (y = 0; y < lh; y += den)
             for (x = 0; x < lw; x += den) {
-                int sx = x / den * num, sy = y / den * num;
-                int d = abs(base[4 * ((size_t)y * lw + x) + 3] -
-                            px[4 * ((size_t)sy * bw + sx) + 3]);
-                if (d > maxd) maxd = d;
-                if (d > 1) diff++;
+                int sx = x / den * num, sy = y / den * num, ch;
+                const unsigned char *pa = base + 4 * ((size_t)y * lw + x);
+                const unsigned char *pb = px + 4 * ((size_t)sy * bw + sx);
+                int da = abs(pa[3] - pb[3]);
+                if (da > maxd) maxd = da;
+                if (da > 1) diff++;
+                for (ch = 0; ch < 3; ch++) {
+                    int dc = abs(pa[ch] - pb[ch]);
+                    if (dc > maxd) maxd = dc;
+                    if (da == 0 ? dc != 0 : dc > 1) diff++;
+                }
             }
-        CHECK(diff == 0 && maxd <= 1, "scale invariance: no pixel moves");
+        CHECK(diff == 0 && maxd <= 1, "scale invariance: no pixel moves (RGBA)");
         if (diff || maxd > 1)
             printf("FAIL %s (line %d): scale invariance at fs %.2f: "
                    "%d pixels moved, max %d\n",
@@ -544,12 +550,20 @@ static void TestCancellation(void) {
     int w = 200, h = 200;
     unsigned char *px = malloc((size_t)w * h * 4);
     PAPERCANCEL c;
+    atomic_int gen;
     CHECK(px != NULL, "alloc");
     if (!px) return;
     memset(&c, 0, sizeof c);
     CHECK(BuildPaperFull(px, w, h, 1.f, &s, &c), "uncancelled bake completes");
     c.stop = 1;
     CHECK(!BuildPaperFull(px, w, h, 1.f, &s, &c), "cancel flag stops the bake");
+    memset(&c, 0, sizeof c);
+    atomic_init(&gen, 3);
+    c.gen = &gen;
+    c.want_gen = 3;
+    CHECK(BuildPaperFull(px, w, h, 1.f, &s, &c), "matching gen completes");
+    atomic_store(&gen, 4);
+    CHECK(!BuildPaperFull(px, w, h, 1.f, &s, &c), "moved gen cancels the bake row-wise");
     free(px);
 }
 
@@ -745,6 +759,14 @@ static void TestCliRefusals(const char *argv0) {
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 2, "cli: dangling --set exits 2");
     CHECK(strstr(out, "key=value"), "cli: dangling --set says what is missing");
 
+    /* --dump-tex rejects non-integer sizes and exits nonzero on write failure */
+    snprintf(cmd, sizeof cmd, "\"%s\" --dump-tex /tmp/x.bmp abc 10 2>&1", bin);
+    st = RunCli(cmd, out, sizeof out);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 2, "cli: non-integer --dump-tex exits 2");
+    snprintf(cmd, sizeof cmd, "\"%s\" --dump-tex /nonexistent-dir/x.bmp 8 8 2>&1", bin);
+    st = RunCli(cmd, out, sizeof out);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 1, "cli: unwritable --dump-tex exits 1");
+
     rmdir(rt);
     rmdir(cf);
 }
@@ -848,6 +870,15 @@ static void TestConfigRoundTrip(void) {
     CHECK(!stamped, "config: a pre-v2 body carries no stamp");
     CHECK(MigrateSettings(&back, stamped) == 1, "config: a pre-v2 96 migrates");
     CHECK(back.panelgap == 0, "config: the migration yields the new default");
+
+    /* CRLF lines must parse cleanly (Windows-edited settings.conf) */
+    back = PaperDefaultSettings();
+    stamped = 0;
+    {
+        char crlf[] = "warmth=77\r\n";
+        CHECK(ConfigParseLine(&back, crlf, &stamped) > 0 && back.warmth == 77,
+              "config: CRLF line parses cleanly");
+    }
 
     /* the stamp is presence, not value: even cfgver=0 in the file counts as
      * stamped, so a hand-edited value cannot re-arm the migration */
