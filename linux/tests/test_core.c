@@ -11,6 +11,7 @@
 
 #define _GNU_SOURCE
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,7 @@
 
 #include <sys/wait.h>
 
-#include "../paper_core.h"
+#include "../../paper_core.h"
 
 static int failures;
 
@@ -545,12 +546,19 @@ static void TestTextureIsScaleInvariant(void) {
     free(base);
 }
 
+struct GEN_CTX { const atomic_int *gen; int want; };
+static int TestGenCancelled(void *ctx) {
+    const struct GEN_CTX *gc = ctx;
+    return atomic_load_explicit(gc->gen, memory_order_relaxed) != gc->want;
+}
+
 static void TestCancellation(void) {
     SETTINGS s = PaperDefaultSettings();
     int w = 200, h = 200;
     unsigned char *px = malloc((size_t)w * h * 4);
     PAPERCANCEL c;
     atomic_int gen;
+    struct GEN_CTX gctx;
     CHECK(px != NULL, "alloc");
     if (!px) return;
     memset(&c, 0, sizeof c);
@@ -559,8 +567,10 @@ static void TestCancellation(void) {
     CHECK(!BuildPaperFull(px, w, h, 1.f, &s, &c), "cancel flag stops the bake");
     memset(&c, 0, sizeof c);
     atomic_init(&gen, 3);
-    c.gen = &gen;
-    c.want_gen = 3;
+    gctx.gen = &gen;
+    gctx.want = 3;
+    c.check = TestGenCancelled;
+    c.ctx = &gctx;
     CHECK(BuildPaperFull(px, w, h, 1.f, &s, &c), "matching gen completes");
     atomic_store(&gen, 4);
     CHECK(!BuildPaperFull(px, w, h, 1.f, &s, &c), "moved gen cancels the bake row-wise");
