@@ -410,10 +410,11 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
 @property (nonatomic, strong) dispatch_source_t sockSrc;
 @property (nonatomic, strong) dispatch_source_t termSrc;
 @property (nonatomic, strong) dispatch_source_t intSrc;
-@property (nonatomic, assign) int lastTex[5];
 @end
 
-@implementation MnPaperApp
+@implementation MnPaperApp {
+    int _lastTex[5];
+}
 
 - (NSRect)frameForScreen:(NSScreen *)screen {
     NSRect r = (g_s.tbmode == TB_COVER) ? screen.frame : screen.visibleFrame;
@@ -588,8 +589,8 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     ClampSettingsOf(&g_s);
     [self requestMode:g_s.mode];
     int tex[5] = { g_s.intensity, g_s.warmth, g_s.grain, g_s.fibre, g_s.blotch };
-    if (memcmp(tex, self.lastTex, sizeof tex) != 0) {
-        memcpy(self.lastTex, tex, sizeof tex);
+    if (memcmp(tex, _lastTex, sizeof tex) != 0) {
+        memcpy(_lastTex, tex, sizeof tex);
         int gen = atomic_fetch_add_explicit(&g_settings_gen, 1, memory_order_release) + 1;
         L("settings: gen %d (intensity %d warmth %d grain %d fibre %d blotch %d)",
           gen, g_s.intensity, g_s.warmth, g_s.grain, g_s.fibre, g_s.blotch);
@@ -912,13 +913,19 @@ int main(int argc, char **argv) {
         if (!dump_tex[0]) {
             SETTINGS probe = PaperDefaultSettings();
             for (int k = 0; k < nsets; k++) {
-                if (strlen(sets[k]) >= STAGE_MAX || !SetKeyValue(&probe, sets[k])) {
-                    L("--set refused: %s", sets[k]);
+                if (strlen(sets[k]) >= STAGE_MAX) {
+                    L("--set refused: %s is %d characters (the maximum is %d)",
+                      sets[k], (int)strlen(sets[k]), STAGE_MAX - 1);
+                    return 2;
+                }
+                if (!SetKeyValue(&probe, sets[k])) {
+                    L("--set refused: %s is not a key=value pair", sets[k]);
                     return 2;
                 }
             }
             if (set_extra) {
-                L("--set refused: more than %d pairs (first ignored: %s)", MAX_SETS, set_extra_first);
+                L("--set refused: more than %d key=value pairs (first ignored: %s)",
+                  MAX_SETS, set_extra_first);
                 return 2;
             }
         }
