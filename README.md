@@ -1,10 +1,13 @@
 # mnPaper
 
 A soft, generated paper texture that settles over your whole screen.
-The release builds are Windows; a Linux Wayland port (paper mode only for
-now) lives in [linux/](linux/README.md). Local, lightweight and free.
-Download `mnPaper.exe` from the
-[Releases page](https://github.com/mnsky-tyan/mnpaper/releases) and run it.
+Release builds cover Windows (`mnPaper.exe`), Linux Wayland
+(`mnpaper-<version>`, see [linux/](linux/README.md)), and macOS universal
+(`mnPaper-<version>-macos-universal.zip`, `macos/`). Windows includes both
+paper and e-ink modes; Linux and macOS are paper mode only for now. All three
+share `paper_core.h`. Local, lightweight and free. Download the asset for your
+OS (plus `SHA256SUMS.txt`) from the
+[Releases page](https://github.com/mnsky-tyan/mnpaper/releases).
 
 ![Paper texture over a YouTube page](assets/screenshot-youtube.png)
 
@@ -37,6 +40,8 @@ desktop-duplication setup on the GPU.
 ## Requirements
 
 - Windows 10 (version 2004+) or Windows 11, x64.
+- Linux: Wayland compositor with `zwlr_layer_shell_v1` (see [linux/README.md](linux/README.md)).
+- macOS 12.0+ (universal `x86_64` + `arm64`, menu bar app with no Dock icon).
 
 ## Install and run
 
@@ -83,6 +88,9 @@ cl /nologo /O2 /W3 mnPaper.c mnPaper.res /FemnPaper.exe
 
 The build produces `mnPaper.exe` in the repo root.
 
+On Linux/Wayland (`libwayland-dev`, `libsystemd-dev`; `dbus` for tests): `cd linux && make && make test`.
+On macOS (Xcode Command Line Tools): `cd macos && make && make test` (produces `mnPaper.app`).
+
 ## Known limitations
 
 - The texture cannot cover the secure desktop (Ctrl+Alt+Delete, UAC prompts,
@@ -110,5 +118,6 @@ The build produces `mnPaper.exe` in the repo root.
   with your display DPI, so it looks small on a high-DPI screen; every
   control still fits and works.
 - E-ink mode can shimmer on content-heavy screens at low shade counts.
-- The exe is not code-signed yet: the first run may show a SmartScreen
-  warning ("More info" -> "Run anyway").
+- Release binaries are not code-signed yet: Windows may show a SmartScreen
+  warning ("More info" -> "Run anyway"), and the macOS app is ad-hoc signed
+  (not notarized), so Gatekeeper may prompt on first launch.
