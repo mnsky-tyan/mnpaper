@@ -91,6 +91,34 @@ The build produces `mnPaper.exe` in the repo root.
 On Linux/Wayland (`libwayland-dev`, `libsystemd-dev`; `dbus` for tests): `cd linux && make && make test`.
 On macOS (Xcode Command Line Tools): `cd macos && make && make test` (produces `mnPaper.app`).
 
+## Architecture and footprint
+
+All three platforms compile the same pure-C core ([paper_core.h](paper_core.h),
+326 lines) with zero external runtime frameworks or texture assets. Each port
+uploads premultiplied BGRA bytes directly into its native compositor surface:
+
+- **Windows** (`mnPaper.c`): Win32 layered overlay strips (GDI) plus optional
+  live D3D11/DXGI e-ink mode.
+- **Linux** (`linux/`): Wayland `zwlr_layer_shell_v1` + `wp_fractional_scale_v1`
+  + triple-buffer `wl_shm` swap + sd-bus tray.
+- **macOS** (`macos/`): AppKit accessory menu-bar app with native capture
+  exclusion (`NSWindowSharingNone` / `NSWindowSharingReadOnly`).
+
+Measured `v2.7.31` release sizes:
+
+- `mnPaper.exe`: 293,888 bytes (287 KiB)
+- `mnpaper-2.7.31` (Linux Wayland): 206,808 bytes (202 KiB); ~10.6 MiB RSS idle on KWin (`59.3 MiB` `wl_shm` backing on 2880x1800)
+- `mnPaper-2.7.31-macos-universal.zip`: 96,702 bytes (94 KiB), universal `x86_64` + `arm64`
+
+GitHub Actions builds and tests all three OSes on every PR and `v*` tag:
+MSVC + 9 Windows regression suites, Linux Wayland core/tray suites,
+ASan + UBSan on Linux and macOS, and live macOS Aqua `screencapture` diffing.
+Related open-source projects in this space include
+[Deckle](https://github.com/Kelvanic/deckle) (macOS),
+[MattePulp](https://github.com/SueBwj/MattePulp) (Windows/macOS), and
+[PaperShell](https://github.com/LaloVene/PaperShell) (GNOME Shell); mnPaper's
+focus is a tiny shared pure-C engine with native 3-OS parity including Wayland.
+
 ## Known limitations
 
 - The texture cannot cover the secure desktop (Ctrl+Alt+Delete, UAC prompts,
@@ -120,4 +148,10 @@ On macOS (Xcode Command Line Tools): `cd macos && make && make test` (produces `
 - E-ink mode can shimmer on content-heavy screens at low shade counts.
 - Release binaries are not code-signed yet: Windows may show a SmartScreen
   warning ("More info" -> "Run anyway"), and the macOS app is ad-hoc signed
-  (not notarized), so Gatekeeper may prompt on first launch.
+  (not notarized), so Gatekeeper may prompt on first launch (clear the
+  quarantine attribute with `xattr -dr com.apple.quarantine mnPaper.app` if
+  needed).
+
+## License
+
+MIT - see [LICENSE](LICENSE).

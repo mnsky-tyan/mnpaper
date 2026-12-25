@@ -34,6 +34,17 @@ jobs:
           make clean && make && make test
           ./mnpaper --dump-tex "$RUNNER_TEMP/linux-dump.bmp" 320 200 235
 
+      - name: Run Linux ASan + UBSan suite
+        working-directory: linux
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cp mnpaper "$RUNNER_TEMP/mnpaper-linux-release"
+          make clean
+          make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" test
+          ./mnpaper --dump-tex "$RUNNER_TEMP/linux-asan-dump.bmp" 320 200 235
+          cp "$RUNNER_TEMP/mnpaper-linux-release" mnpaper
+
       - name: Upload Linux binary
         uses: actions/upload-artifact@v7
         with:
@@ -112,6 +123,24 @@ jobs:
           lipo -info mnpaper
           codesign --verify --deep --strict mnPaper.app
 
+      - name: Run macOS ASan + UBSan core suite
+        working-directory: macos
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          SAN="$RUNNER_TEMP/mac-san"
+          mkdir -p "$SAN/tests"
+          cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Wno-unused-parameter -fobjc-arc \
+            mnpaper.m -o "$SAN/mnpaper" \
+            -framework Cocoa -framework CoreGraphics -framework QuartzCore
+          cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Wno-unused-parameter \
+            ../linux/tests/test_core.c -o "$SAN/tests/test_core" -lm
+          "$SAN/tests/test_core"
+          "$SAN/mnpaper" --dump-tex "$SAN/mac-asan-dump.bmp" 320 200 235
+
       - name: Verify live Aqua overlay, capture exclusion, and IPC
         run: |
           set -euo pipefail
@@ -124,9 +153,111 @@ jobs:
 
           echo "session: $(launchctl managername 2>/dev/null || echo unknown) | $(sw_vers -productVersion)"
 
+          cat > "$WORK/backdrop.m" <<'OBJC'
+          #import <Cocoa/Cocoa.h>
+          @interface LightView : NSView
+          @end
+          @implementation LightView
+          - (void)drawRect:(NSRect)dirtyRect {
+              [[NSColor colorWithSRGBRed:0.965 green:0.953 blue:0.925 alpha:1.0] setFill];
+              NSRectFill(self.bounds);
+              CGFloat cw = MIN(920.0, self.bounds.size.width - 120.0);
+              CGFloat ch = MIN(560.0, self.bounds.size.height - 160.0);
+              NSRect card = NSMakeRect((self.bounds.size.width - cw) / 2.0,
+                                       (self.bounds.size.height - ch) / 2.0, cw, ch);
+              NSBezierPath *cp = [NSBezierPath bezierPathWithRoundedRect:card xRadius:18 yRadius:18];
+              [[NSColor whiteColor] setFill];
+              [cp fill];
+              [[NSColor colorWithSRGBRed:0.86 green:0.84 blue:0.79 alpha:1.0] setStroke];
+              [cp setLineWidth:1.0];
+              [cp stroke];
+
+              NSDictionary *hAttrs = @{
+                  NSFontAttributeName: [NSFont fontWithName:@"Georgia-Bold" size:38] ?: [NSFont boldSystemFontOfSize:38],
+                  NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.13 green:0.12 blue:0.11 alpha:1.0]
+              };
+              [@"mnPaper - procedural paper texture" drawAtPoint:NSMakePoint(card.origin.x + 56, card.origin.y + ch - 110)
+                                                 withAttributes:hAttrs];
+
+              NSDictionary *sAttrs = @{
+                  NSFontAttributeName: [NSFont systemFontOfSize:16 weight:NSFontWeightMedium],
+                  NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.42 green:0.39 blue:0.35 alpha:1.0]
+              };
+              [@"Shared pure-C engine across Windows, Linux Wayland, and macOS AppKit." drawAtPoint:NSMakePoint(card.origin.x + 56, card.origin.y + ch - 146)
+                                                                                     withAttributes:sAttrs];
+
+              NSBezierPath *rule = [NSBezierPath bezierPath];
+              [rule moveToPoint:NSMakePoint(card.origin.x + 56, card.origin.y + ch - 168)];
+              [rule lineToPoint:NSMakePoint(card.origin.x + cw - 56, card.origin.y + ch - 168)];
+              [[NSColor colorWithSRGBRed:0.89 green:0.87 blue:0.83 alpha:1.0] setStroke];
+              [rule stroke];
+
+              NSString *body = @"Digital displays emit flat, uniform light that can feel harsh during long reading and coding sessions. "
+                                "mnPaper renders a subtle, deterministic paper grain directly in pure C - no external texture assets, "
+                                "no heavyweight runtime, and identical pixel math on every platform. Adjust intensity, warmth, grain, "
+                                "fibre, and blotch live while clicks and keystrokes pass straight through to the windows below.\n\n"
+                                "On macOS, NSWindowSharingNone hides the overlay from screenshots and screen shares while keeping the "
+                                "menu-bar control icon visible. Toggle cover mode to keep the menu bar and Dock crisp or wrap the whole screen.";
+              NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+              ps.lineSpacing = 8.0;
+              NSDictionary *bAttrs = @{
+                  NSFontAttributeName: [NSFont fontWithName:@"Georgia" size:20] ?: [NSFont systemFontOfSize:20],
+                  NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.18 green:0.17 blue:0.15 alpha:1.0],
+                  NSParagraphStyleAttributeName: ps
+              };
+              [body drawInRect:NSMakeRect(card.origin.x + 56, card.origin.y + 110, cw - 112, ch - 300)
+                withAttributes:bAttrs];
+
+              NSArray<NSColor *> *sw = @[
+                  [NSColor colorWithSRGBRed:0.18 green:0.35 blue:0.53 alpha:1.0],
+                  [NSColor colorWithSRGBRed:0.24 green:0.49 blue:0.35 alpha:1.0],
+                  [NSColor colorWithSRGBRed:0.71 green:0.35 blue:0.22 alpha:1.0],
+                  [NSColor colorWithSRGBRed:0.85 green:0.78 blue:0.65 alpha:1.0],
+                  [NSColor colorWithSRGBRed:0.91 green:0.91 blue:0.90 alpha:1.0]
+              ];
+              for (NSUInteger i = 0; i < sw.count; i++) {
+                  NSRect chip = NSMakeRect(card.origin.x + 56 + i * 76, card.origin.y + 44, 60, 34);
+                  NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:chip xRadius:8 yRadius:8];
+                  [sw[i] setFill];
+                  [bp fill];
+              }
+          }
+          @end
+          int main(void) {
+              @autoreleasepool {
+                  NSApplication *app = [NSApplication sharedApplication];
+                  [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                  NSMutableArray<NSWindow *> *wins = [NSMutableArray array];
+                  for (NSScreen *sc in [NSScreen screens]) {
+                      NSRect fr = sc.frame;
+                      NSWindow *w = [[NSWindow alloc] initWithContentRect:fr
+                                                                styleMask:NSWindowStyleMaskBorderless
+                                                                  backing:NSBackingStoreBuffered
+                                                                    defer:NO];
+                      [w setLevel:NSNormalWindowLevel];
+                      [w setIgnoresMouseEvents:YES];
+                      [w setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                                NSWindowCollectionBehaviorStationary |
+                                                NSWindowCollectionBehaviorIgnoresCycle)];
+                      [w setContentView:[[LightView alloc] initWithFrame:NSMakeRect(0, 0, fr.size.width, fr.size.height)]];
+                      [w orderFrontRegardless];
+                      [wins addObject:w];
+                  }
+                  (void)wins;
+                  [app run];
+              }
+              return 0;
+          }
+          OBJC
+          cc -O2 -fobjc-arc "$WORK/backdrop.m" -o "$WORK/backdrop" -framework Cocoa
+          "$WORK/backdrop" &
+          BPID=$!
+          trap 'kill "$BPID" 2>/dev/null || true; wait "$BPID" 2>/dev/null || true' EXIT
+          sleep 1
+
           screencapture -x "$WORK/out/macos_baseline.png" 2>&1 || echo "screencapture baseline returned $?"
 
-          "$BIN" --set master=1 --set share=1 --set tbmode=1 --set intensity=35 --set warmth=85 --set grain=4 --set fibre=60 --set blotch=50 \
+          "$BIN" --set master=1 --set share=1 --set tbmode=1 --set intensity=24 --set warmth=55 --set grain=4 --set fibre=45 --set blotch=30 \
             --log "$WORK/out/mac.log" &
           PID=$!
 
