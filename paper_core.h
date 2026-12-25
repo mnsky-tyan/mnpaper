@@ -168,6 +168,61 @@ static inline int NormalizeMode(SETTINGS *s) {
     return 0;
 }
 
+/* --------------------------------------------------------------- presets --- */
+
+typedef struct {
+    const char *id;
+    const char *label;
+    int intensity, warmth, grain, fibre, blotch;
+} PAPERPRESET;
+
+#define PAPER_PRESET_COUNT 6
+
+static inline const PAPERPRESET *PaperPresetAt(int idx) {
+    static const PAPERPRESET presets[PAPER_PRESET_COUNT] = {
+        { "subtle",    "Subtle Matte",   12, 35, 4, 30, 15 },
+        { "wove",      "Crisp Wove",     20, 45, 3, 55, 20 },
+        { "warm",      "Warm Book",      24, 70, 4, 40, 25 },
+        { "newsprint", "Cool Newsprint", 22, 15, 5, 45, 35 },
+        { "parchment", "Aged Parchment", 32, 90, 6, 50, 55 },
+        { "dark",      "Soft Dark",      10, 20, 3, 25, 10 },
+    };
+    if (idx < 0 || idx >= PAPER_PRESET_COUNT) return NULL;
+    return &presets[idx];
+}
+
+static inline const PAPERPRESET *PaperFindPreset(const char *id) {
+    int i;
+    if (!id || !*id) return NULL;
+    for (i = 0; i < PAPER_PRESET_COUNT; i++) {
+        const PAPERPRESET *p = PaperPresetAt(i);
+        if (!paper_strcasecmp(p->id, id)) return p;
+    }
+    return NULL;
+}
+
+static inline void PaperApplyPreset(SETTINGS *s, const PAPERPRESET *p) {
+    if (!s || !p) return;
+    s->intensity = p->intensity;
+    s->warmth    = p->warmth;
+    s->grain     = p->grain;
+    s->fibre     = p->fibre;
+    s->blotch    = p->blotch;
+}
+
+static inline int PaperMatchPreset(const SETTINGS *s) {
+    int i;
+    if (!s) return -1;
+    for (i = 0; i < PAPER_PRESET_COUNT; i++) {
+        const PAPERPRESET *p = PaperPresetAt(i);
+        if (s->intensity == p->intensity && s->warmth == p->warmth &&
+            s->grain == p->grain && s->fibre == p->fibre &&
+            s->blotch == p->blotch)
+            return i;
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------ the paper --- */
 
 static unsigned lh(int x, int y, int seed) {
@@ -254,11 +309,51 @@ static PAPERPARAMS PaperParams(int w, float fs, const SETTINGS *sp) {
     return p;
 }
 
-static void PaperPixel(unsigned char *out, int x, int y, const PAPERPARAMS *p) {
-    float u = (float)x / p->fs, v = (float)y / p->fs;
-    float grain = fbm(u / (float)p->s.grain, v / (float)p->s.grain, p->pg);
-    float fibre = fbm(u / 2.f, v / 12.f, p->pf);
-    float macro = fbm(u / 90.f, v / 70.f, p->pm);
+typedef struct {
+    int mask, ya, yb, seed;
+    float fy, amp;
+} PAPERROW;
+
+static inline void PaperRowPrepare(PAPERROW oct[4], float y, int p) {
+    float amp = 0.5f;
+    int i;
+    for (i = 0; i < 4; i++) {
+        int y0 = (int)floorf(y);
+        float fy = y - (float)y0;
+        int mask = p - 1;
+        oct[i].mask = mask;
+        oct[i].ya = y0 & mask;
+        oct[i].yb = (oct[i].ya + 1) & mask;
+        oct[i].fy = fy * fy * (3.f - 2.f * fy);
+        oct[i].seed = i * 101 + 7;
+        oct[i].amp = amp;
+        amp *= 0.5f;
+        y *= 2.01f;
+        p *= 2;
+    }
+}
+
+static inline float PaperFbmRow(float x, const PAPERROW oct[4]) {
+    float sum = 0.f;
+    int i;
+    for (i = 0; i < 4; i++) {
+        int x0 = (int)floorf(x);
+        float fx = x - (float)x0;
+        int mask = oct[i].mask, xa = x0 & mask, xb = (xa + 1) & mask;
+        int ya = oct[i].ya, yb = oct[i].yb, seed = oct[i].seed;
+        float v00 = lh(xa, ya, seed) * R32, v10 = lh(xb, ya, seed) * R32;
+        float v01 = lh(xa, yb, seed) * R32, v11 = lh(xb, yb, seed) * R32;
+        float s = fx * fx * (3.f - 2.f * fx);
+        float a = v00 + (v10 - v00) * s;
+        float b = v01 + (v11 - v01) * s;
+        sum += oct[i].amp * (a + (b - a) * oct[i].fy);
+        x *= 2.03f;
+    }
+    return sum / 0.9375f; /* 0.5 + 0.25 + 0.125 + 0.0625 */
+}
+
+static inline void PaperWritePixel(unsigned char *out, float grain, float fibre,
+                                   float macro, const PAPERPARAMS *p) {
     float d = (grain - 0.5f) * 2.f;
     float mag = d < 0 ? -d : d;
     float magN = mag * PAPER_MAG_SCALE;
@@ -283,6 +378,14 @@ static void PaperPixel(unsigned char *out, int x, int y, const PAPERPARAMS *p) {
     out[3] = (unsigned char)ai;
 }
 
+static inline void PaperPixel(unsigned char *out, int x, int y, const PAPERPARAMS *p) {
+    float u = (float)x / p->fs, v = (float)y / p->fs;
+    float grain = fbm(u / (float)p->s.grain, v / (float)p->s.grain, p->pg);
+    float fibre = fbm(u / 2.f, v / 12.f, p->pf);
+    float macro = fbm(u / 90.f, v / 70.f, p->pm);
+    PaperWritePixel(out, grain, fibre, macro, p);
+}
+
 /* Portable row-wise cancellation hook (avoids requiring C11 <stdatomic.h> on MSVC). */
 typedef struct {
     volatile int stop;
@@ -303,9 +406,20 @@ static int BuildPaperFull(unsigned char *px, int w, int h, float fs,
     PAPERPARAMS p = PaperParams((int)((float)w / step + 0.5f), step, sp);
     int x, y;
     for (y = 0; y < h; y++) {
+        float v = (float)y / p.fs;
+        PAPERROW rg[4], rf[4], rm[4];
+        unsigned char *row = px + 4 * ((size_t)y * (size_t)w);
         if (PaperCancelledOf(cancel)) return 0;
-        for (x = 0; x < w; x++)
-            PaperPixel(px + 4 * ((size_t)y * (size_t)w + (size_t)x), x, y, &p);
+        PaperRowPrepare(rg, v / (float)p.s.grain, p.pg);
+        PaperRowPrepare(rf, v / 12.f, p.pf);
+        PaperRowPrepare(rm, v / 70.f, p.pm);
+        for (x = 0; x < w; x++) {
+            float u = (float)x / p.fs;
+            float grain = PaperFbmRow(u / (float)p.s.grain, rg);
+            float fibre = PaperFbmRow(u / 2.f, rf);
+            float macro = PaperFbmRow(u / 90.f, rm);
+            PaperWritePixel(row + 4 * (size_t)x, grain, fibre, macro, &p);
+        }
     }
     return 1;
 }

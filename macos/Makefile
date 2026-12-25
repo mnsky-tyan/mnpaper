@@ -8,7 +8,7 @@ CC      ?= clang
 ARCHS   ?= -arch x86_64 -arch arm64
 CFLAGS  ?= -O2 -mmacosx-version-min=12.0
 WARN     = -Wall -Wextra -Wno-unused-parameter
-LDFLAGS  = -framework Cocoa -framework CoreGraphics -framework QuartzCore
+LDFLAGS  = -framework Cocoa -framework CoreGraphics -framework QuartzCore -framework Carbon
 
 VER := $(shell sed -n 's/^\#define MNVER_STR *"\(.*\)"/\1/p' ../version.h)
 APP  = mnPaper.app

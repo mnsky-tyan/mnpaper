@@ -3,10 +3,13 @@
 A soft, generated paper texture that settles over your whole screen.
 Release builds cover Windows (`mnPaper.exe`), Linux Wayland
 (`mnpaper-<version>`, see [linux/](linux/README.md)), and macOS universal
-(`mnPaper-<version>-macos-universal.zip`, `macos/`). Windows includes both
-paper and e-ink modes; Linux and macOS are paper mode only for now. All three
-share `paper_core.h`. Local, lightweight and free. Download the asset for your
-OS (plus `SHA256SUMS.txt`) from the
+(`mnPaper-<version>-macos-universal.zip`, `macos/`). A beta GNOME Shell
+extension (45-49, no background daemon) lives in [gnome/](gnome/README.md).
+Windows includes both paper and e-ink modes; Linux, macOS, and GNOME are paper
+mode only for now. All platforms share `paper_core.h` and six curated
+presets (`subtle`, `wove`, `warm`, `newsprint`, `parchment`, `dark`) right in
+the tray/menu bar. Local, lightweight and free. Download the asset for your OS
+(plus `SHA256SUMS.txt`) from the
 [Releases page](https://github.com/mnsky-tyan/mnpaper/releases).
 
 ![Paper texture over a YouTube page](assets/screenshot-youtube.png)
@@ -34,13 +37,12 @@ desktop-duplication setup on the GPU.
   (a checkbox; e-ink mode is always hidden from captures, because Desktop
   Duplication would otherwise capture its own output).
 - Adjust parameters like strength, warmth, grain, fibre, blotch on your own.
-- Keyboard: **Ctrl+Alt+P** toggles the texture, **Ctrl+Alt+E** switches
-  between paper and e-ink mode (and turns the effect on if it was off).
+- **Keyboard:** On Windows, **Ctrl+Alt+P** toggles the texture and **Ctrl+Alt+E** switches modes. On macOS, **Ctrl+Option+P** toggles the texture (no Accessibility prompt). On Wayland compositors, bind `mnpaper --toggle` in your compositor shortcut settings.
 
 ## Requirements
 
 - Windows 10 (version 2004+) or Windows 11, x64.
-- Linux: Wayland compositor with `zwlr_layer_shell_v1` (see [linux/README.md](linux/README.md)).
+- Linux: Wayland compositor with `zwlr_layer_shell_v1` (see [linux/README.md](linux/README.md)), or GNOME Shell 45-49 via [gnome/](gnome/README.md) (beta, syntax-checked only).
 - macOS 12.0+ (universal `x86_64` + `arm64`, menu bar app with no Dock icon).
 
 ## Install and run
@@ -98,21 +100,27 @@ All three platforms compile the same pure-C core ([paper_core.h](paper_core.h),
 uploads premultiplied BGRA bytes directly into its native compositor surface:
 
 - **Windows** (`mnPaper.c`): Win32 layered overlay strips (GDI) plus optional
-  live D3D11/DXGI e-ink mode.
+  live D3D11/DXGI e-ink mode (4 KB integer/Bayer lookup table).
 - **Linux** (`linux/`): Wayland `zwlr_layer_shell_v1` + `wp_fractional_scale_v1`
-  + triple-buffer `wl_shm` swap + sd-bus tray.
-- **macOS** (`macos/`): AppKit accessory menu-bar app with native capture
-  exclusion (`NSWindowSharingNone` / `NSWindowSharingReadOnly`).
+  + triple-buffer `wl_shm` swap (with a `1x1` transparent `wp_viewport` hide
+  buffer, ~33% less shared memory) + minimalist sd-bus tray.
+- **macOS** (`macos/`): AppKit accessory menu-bar app (no dedicated settings
+  window), `NSWindowSharingNone` / `NSWindowSharingReadOnly` capture exclusion,
+  `LaunchAgent` login autostart, and global `Ctrl+Option+P` hotkey (Carbon, no
+  Accessibility permission prompt).
+- **GNOME Shell** (`gnome/`, beta): minimalist GJS extension (45-49) that calls
+  `mnpaper --dump-rgba` one-shot with no background daemon.
 
 Measured `v2.7.31` release sizes:
 
 - `mnPaper.exe`: 293,888 bytes (287 KiB)
-- `mnpaper-2.7.31` (Linux Wayland): 206,808 bytes (202 KiB); ~10.6 MiB RSS idle on KWin (`59.3 MiB` `wl_shm` backing on 2880x1800)
+- `mnpaper-2.7.31` (Linux Wayland): 206,808 bytes (202 KiB); ~10.6 MiB RSS idle on KWin (`59.3 MiB` `wl_shm` backing in `v2.7.31`; `~39.6 MiB` after the `1x1` hide buffer)
 - `mnPaper-2.7.31-macos-universal.zip`: 96,702 bytes (94 KiB), universal `x86_64` + `arm64`
 
 GitHub Actions builds and tests all three OSes on every PR and `v*` tag:
 MSVC + 9 Windows regression suites, Linux Wayland core/tray suites,
-ASan + UBSan on Linux and macOS, and live macOS Aqua `screencapture` diffing.
+ASan + UBSan on Linux and macOS, GNOME extension JSON/syntax checks, and live
+macOS Aqua `screencapture` diffing.
 Related open-source projects in this space include
 [Deckle](https://github.com/Kelvanic/deckle) (macOS),
 [MattePulp](https://github.com/SueBwj/MattePulp) (Windows/macOS), and
