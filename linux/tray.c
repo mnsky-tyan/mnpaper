@@ -44,6 +44,8 @@ enum {
     ID_FIBRE_BASE = 120,        /* + index 0..9 -> 121..130 */
     ID_BLOTCH = 12,
     ID_BLOTCH_BASE = 140,       /* + index 0..9 -> 141..150 */
+    ID_PRESET = 13,
+    ID_PRESET_BASE = 160,       /* + index 0..N-1 -> 161.. */
 };
 
 /* Work bound for one D-Bus call.  This menu has 50 items (12 root rows plus
@@ -142,6 +144,11 @@ static int StepIndex(const int *steps, int v) {
 static int GrainIndex(void)  { return StepIndex(GRAIN_STEPS, cb->query_grain()); }
 static int FibreIndex(void)  { return StepIndex(TENS_STEPS, cb->query_fibre()); }
 static int BlotchIndex(void) { return StepIndex(TENS_STEPS, cb->query_blotch()); }
+static int PresetCount(void) { return cb->query_preset_count ? cb->query_preset_count() : 0; }
+static int PresetIndex(void) { return cb->query_preset ? cb->query_preset() : -1; }
+static const char *PresetLabel(int i) {
+    return (cb->query_preset_label && i >= 0 && i < PresetCount()) ? cb->query_preset_label(i) : NULL;
+}
 
 /* One authority for "is this id a radio row, which row is it, which row of its
  * submenu is checked, what value does it set, what does it say, and which
@@ -153,11 +160,17 @@ static int BlotchIndex(void) { return StepIndex(TENS_STEPS, cb->query_blotch());
  * other, and a new submenu only has to be added here. */
 static int RadioRow(int32_t id, int *row, int *cur, int *step,
                     const char **name, void (**set)(int)) {
+    int pi = id - ID_PRESET_BASE - 1;
     int si = id - ID_STRENGTH_BASE - 1;
     int wi = id - ID_WARMTH_BASE - 1;
     int gi = id - ID_GRAIN_BASE - 1;
     int fi = id - ID_FIBRE_BASE - 1;
     int bi = id - ID_BLOTCH_BASE - 1;
+    if (pi >= 0 && pi < PresetCount()) {
+        *row = pi; *cur = PresetIndex();
+        *step = pi; *name = PresetLabel(pi);
+        *set = cb->apply_preset; return 1;
+    }
     if (si >= 0 && si < 4) {
         *row = si; *cur = StrengthIndex();
         *step = STRENGTH_STEPS[si]; *name = STRENGTH_NAMES[si];
@@ -188,7 +201,8 @@ static int RadioRow(int32_t id, int *row, int *cur, int *step,
 
 static int MenuChildCount(int id) {
     switch (id) {
-    case ID_ROOT: return 12;
+    case ID_ROOT: return 13;
+    case ID_PRESET: return PresetCount();
     case ID_STRENGTH: return 4;
     case ID_WARMTH: return 4;
     case ID_GRAIN: return TEX_STEPS;
@@ -200,12 +214,13 @@ static int MenuChildCount(int id) {
 static int MenuChild(int id, int idx) {
     switch (id) {
     case ID_ROOT: {
-        static const int root[12] = { ID_SHOW, ID_SEP1, ID_STRENGTH, ID_WARMTH,
+        static const int root[13] = { ID_SHOW, ID_PRESET, ID_SEP1, ID_STRENGTH, ID_WARMTH,
                                       ID_GRAIN, ID_FIBRE, ID_BLOTCH,
                                       ID_SEP2, ID_AUTOSTART, ID_EDITCFG,
                                       ID_SEP3, ID_QUIT };
         return root[idx];
     }
+    case ID_PRESET: return ID_PRESET_BASE + 1 + idx;
     case ID_STRENGTH: return ID_STRENGTH_BASE + 1 + idx;
     case ID_WARMTH: return ID_WARMTH_BASE + 1 + idx;
     case ID_GRAIN: return ID_GRAIN_BASE + 1 + idx;
@@ -249,6 +264,7 @@ static int PropAppend(sd_bus_message *m, int32_t id, const char *key) {
         const char *label = NULL;
         switch (id) {
         case ID_SHOW: label = "Show paper"; break;
+        case ID_PRESET: label = "Presets"; break;
         case ID_STRENGTH: label = "Strength"; break;
         case ID_WARMTH: label = "Warmth"; break;
         case ID_GRAIN: label = "Grain"; break;
@@ -956,7 +972,7 @@ void tray_state_changed(void) {
          * nothing - the layout reports no checked row either.  The entries are
          * streamed into the signal, so there is no hand-counted array size to
          * keep in step with the menu. */
-        static const int roots[] = { ID_STRENGTH, ID_WARMTH, ID_GRAIN,
+        static const int roots[] = { ID_PRESET, ID_STRENGTH, ID_WARMTH, ID_GRAIN,
                                      ID_FIBRE, ID_BLOTCH };
         int i, j;
         r = sd_bus_message_open_container(sig, SD_BUS_TYPE_ARRAY, "(ia{sv})");

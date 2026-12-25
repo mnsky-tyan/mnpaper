@@ -74,6 +74,7 @@
 #define IDM_STRENGTH    9007      /* + index: 10/20/30/40 */
 #define IDM_SHARE       9020
 #define IDM_TBMODE      9023      /* + index: cover / not cover */
+#define IDM_PRESET      9030      /* + index: 0..PAPER_PRESET_COUNT-1 */
 #define IDM_AUTOSTART   9005
 #define IDM_AUTOUPD     9021
 #define IDM_EXIT        9006
@@ -1367,20 +1368,20 @@ static void EinkShutdownCapture(void);
  * when given a snapshotted SETTINGS copy. */
 static void EinkRenderWith(const unsigned char *src, unsigned char *dst,
                            int w, int h, const SETTINGS *sp) {
-    int x, y;
+    unsigned char lut[16][256];
+    int x, y, b, l;
     int levels = sp->shades;
     double gain = 0.6 + (sp->contrast / 100.0) * 1.4;
     double ds = sp->dither / 100.0;
     double scale = (levels > 1) ? 255.0 / (levels - 1) : 0.0;
 
     if (w <= 0 || h <= 0 || !src || !dst) return;
-    for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            const unsigned char *s = src + 4 * ((size_t)y * w + x);
-            unsigned char *d = dst + 4 * ((size_t)y * w + x);
-            double lum = 0.299 * s[2] + 0.587 * s[1] + 0.114 * s[0];
-            double v = (lum - 128.0) * gain + 128.0;
-            double off = (BAYER4[y & 3][x & 3] / 16.0 - 0.5) * ds;
+    /* Precompute all 16 Bayer cells x 256 integer luminance levels once per
+     * frame (4 KB L1 table) instead of calling floor() per pixel at 20 Hz. */
+    for (b = 0; b < 16; b++) {
+        double off = (BAYER4[b >> 2][b & 3] / 16.0 - 0.5) * ds;
+        for (l = 0; l < 256; l++) {
+            double v = ((double)l - 128.0) * gain + 128.0;
             int lvl, out;
             if (v < 0) v = 0;
             if (v > 255) v = 255;
@@ -1388,7 +1389,19 @@ static void EinkRenderWith(const unsigned char *src, unsigned char *dst,
             if (lvl < 0) lvl = 0;
             if (lvl > levels - 1) lvl = levels - 1;
             out = (int)(lvl * scale + 0.5);
-            d[0] = d[1] = d[2] = (unsigned char)out;
+            lut[b][l] = (unsigned char)out;
+        }
+    }
+    for (y = 0; y < h; y++) {
+        int bbase = (y & 3) << 2;
+        const unsigned char *srow = src + 4 * ((size_t)y * (size_t)w);
+        unsigned char *drow = dst + 4 * ((size_t)y * (size_t)w);
+        for (x = 0; x < w; x++) {
+            const unsigned char *s = srow + 4 * (size_t)x;
+            unsigned char *d = drow + 4 * (size_t)x;
+            int lum = (77 * s[2] + 150 * s[1] + 29 * s[0] + 128) >> 8;
+            unsigned char out = lut[bbase | (x & 3)][lum];
+            d[0] = d[1] = d[2] = out;
             d[3] = 255;
         }
     }
@@ -3596,14 +3609,23 @@ static const WCHAR *STRENGTH_NAMES[4] = { L"Subtle (10)", L"Soft (20)", L"Medium
 
 static void TrayMenu(void) {
     HMENU m = CreatePopupMenu();
+    HMENU psub = CreatePopupMenu();
     HMENU sub = CreatePopupMenu();
     HMENU tbs = CreatePopupMenu();
     POINT pt;
-    int i;
+    int i, curPreset = PaperMatchPreset(&g_s);
+    for (i = 0; i < PAPER_PRESET_COUNT; i++) {
+        const PAPERPRESET *p = PaperPresetAt(i);
+        WCHAR wlabel[64];
+        MultiByteToWideChar(CP_UTF8, 0, p->label, -1, wlabel, 64);
+        AppendMenuW(psub, MF_STRING | (curPreset == i ? MF_CHECKED : 0),
+                    IDM_PRESET + i, wlabel);
+    }
     for (i = 0; i < 4; i++)
         AppendMenuW(sub, MF_STRING | (g_s.intensity == STRENGTH_STEPS[i] ? MF_CHECKED : 0),
                     IDM_STRENGTH + i, STRENGTH_NAMES[i]);
     AppendMenuW(m, MF_STRING | (g_s.master ? MF_CHECKED : 0), IDM_MASTER, L"Paper effect on");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)psub, L"Presets");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Strength");
     AppendMenuW(m, MF_STRING | (g_s.mode == MODE_PAPER ? MF_CHECKED : 0), IDM_PAPER, L"Paper texture");
@@ -3629,6 +3651,7 @@ static void TrayMenu(void) {
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_host, NULL);
     PostMessageW(g_host, WM_NULL, 0, 0);   /* KB135788: dismiss cleanly if the
                                             * foreground window changed */
+    DestroyMenu(psub);
     DestroyMenu(sub);
     DestroyMenu(tbs);
     DestroyMenu(m);
@@ -3743,6 +3766,23 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ActivateMode(MODE_EINK);
             break;
         case IDM_SETTINGS:  OpenSettings(); break;
+        case IDM_PRESET + 0: case IDM_PRESET + 1: case IDM_PRESET + 2:
+        case IDM_PRESET + 3: case IDM_PRESET + 4: case IDM_PRESET + 5: {
+            const PAPERPRESET *p = PaperPresetAt(LOWORD(wp) - IDM_PRESET);
+            if (!p) break;
+            PaperApplyPreset(&g_s, p);
+            {
+                HWND dlg = LiveDlg();
+                if (dlg) DialogPushSettings(dlg);
+            }
+            SaveSettings();
+            if (g_s.master && g_s.mode == MODE_PAPER)
+                RequestPaper();
+            else if (g_s.master)
+                RepaintAll();
+            L("preset=%s", p->id);
+            break;
+        }
         case IDM_STRENGTH + 0: case IDM_STRENGTH + 1:
         case IDM_STRENGTH + 2: case IDM_STRENGTH + 3:
             g_s.intensity = STRENGTH_STEPS[LOWORD(wp) - IDM_STRENGTH];
@@ -3921,6 +3961,34 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdline, int show) {
             else if (!_wcsicmp(argv[i], L"--eink"))   g_cmd = CMD_EINK;
             else if (!_wcsicmp(argv[i], L"--settings")) g_cmd = CMD_SETTINGS;
             else if (!_wcsicmp(argv[i], L"--quit"))   g_cmd = CMD_QUIT;
+            else if (!_wcsicmp(argv[i], L"--preset")) {
+                char pid[64];
+                const PAPERPRESET *p;
+                if (i + 1 >= argc) {
+                    L("--preset needs a name (subtle|wove|warm|newsprint|parchment|dark)");
+                    set_bad_cli = 1;
+                    continue;
+                }
+                i++;
+                pid[0] = 0;
+                WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, pid, sizeof pid, NULL, NULL);
+                p = PaperFindPreset(pid);
+                if (!p) {
+                    L("--preset refused: unknown preset '%s'", pid);
+                    set_bad_cli = 1;
+                    continue;
+                }
+                if (g_nsets + 5 > 16) {
+                    L("--preset refused: batch limit (16) exceeded");
+                    set_bad_cli = 1;
+                    continue;
+                }
+                _snwprintf(g_sets[g_nsets++], 79, L"intensity=%d", p->intensity);
+                _snwprintf(g_sets[g_nsets++], 79, L"warmth=%d",    p->warmth);
+                _snwprintf(g_sets[g_nsets++], 79, L"grain=%d",     p->grain);
+                _snwprintf(g_sets[g_nsets++], 79, L"fibre=%d",     p->fibre);
+                _snwprintf(g_sets[g_nsets++], 79, L"blotch=%d",    p->blotch);
+            }
             else if (!_wcsicmp(argv[i], L"--set")) {
                 int added = 0;
                 while (i + 1 < argc && argv[i + 1][0] != L'-') {

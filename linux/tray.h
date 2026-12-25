@@ -29,6 +29,7 @@
 
 struct TRAYCB {
     void (*toggle_show)(void);       /* left click, or Show paper          */
+    void (*apply_preset)(int idx);   /* Presets radio (0..preset_count-1)  */
     void (*set_intensity)(int v);    /* Strength radio (10/20/30/40)       */
     void (*set_warmth)(int v);       /* Warmth radio (10/45/75/95)         */
     void (*set_grain)(int v);        /* Grain radio (2..12)                */
@@ -38,6 +39,9 @@ struct TRAYCB {
     void (*edit_settings)(void);     /* Edit settings file...              */
     void (*quit)(void);              /* Quit                               */
     int  (*query_master)(void);      /* current state, for menu checkmarks */
+    int  (*query_preset)(void);      /* active preset index, or -1         */
+    int  (*query_preset_count)(void);
+    const char *(*query_preset_label)(int idx);
     int  (*query_intensity)(void);
     int  (*query_warmth)(void);
     int  (*query_grain)(void);

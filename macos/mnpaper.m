@@ -15,8 +15,10 @@
  */
 
 #import <Cocoa/Cocoa.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
+#include <mach-o/dyld.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -201,6 +203,88 @@ static int DumpBmp(const char *path, const unsigned char *bgra, int w, int h) {
     if (fclose(f)) ok = 0;
     free(row);
     return ok;
+}
+
+static int DumpRgba(const char *path, const unsigned char *bgra, int w, int h) {
+    size_t total = (size_t)w * (size_t)h * 4u;
+    FILE *f = fopen(path, "wb");
+    int ok = 1;
+    if (!f) return 0;
+    if (fwrite(bgra, 1, total, f) != total) ok = 0;
+    if (fclose(f)) ok = 0;
+    return ok;
+}
+
+static const char *MacExePath(void) {
+    static char resolved[PATH_MAX];
+    static int known;
+    if (!known) {
+        char raw[PATH_MAX];
+        uint32_t sz = sizeof raw;
+        if (_NSGetExecutablePath(raw, &sz) != 0) return NULL;
+        if (!realpath(raw, resolved)) snprintf(resolved, sizeof resolved, "%s", raw);
+        known = 1;
+    }
+    return access(resolved, F_OK) == 0 ? resolved : NULL;
+}
+
+static const char *AutostartPath(void) {
+    static char path[640];
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && *xdg) return NULL; /* keep tests/CI isolated from ~/Library/LaunchAgents */
+    if (!home || !*home) return NULL;
+    snprintf(path, sizeof path, "%s/Library/LaunchAgents/com.mnsky.mnpaper.plist", home);
+    return path;
+}
+
+static int AutostartMatchesExe(const char *path, const char *exe) {
+    FILE *f = fopen(path, "r");
+    char buf[4096], needle[PATH_MAX + 32];
+    size_t n;
+    if (!f || !exe) { if (f) fclose(f); return 0; }
+    n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    snprintf(needle, sizeof needle, "<string>%s</string>", exe);
+    return strstr(buf, "com.mnsky.mnpaper") != NULL && strstr(buf, needle) != NULL;
+}
+
+static void SyncAutostartFromDisk(SETTINGS *s) {
+    const char *p = AutostartPath();
+    const char *exe = MacExePath();
+    s->autostart = (p && exe && AutostartMatchesExe(p, exe)) ? 1 : 0;
+}
+
+static void ApplyAutostart(int on) {
+    const char *p = AutostartPath();
+    const char *exe = MacExePath();
+    const char *home = getenv("HOME");
+    char dir[600], tmp[700];
+    if (!p || !exe || !home) return;
+    if (!on) {
+        if (AutostartMatchesExe(p, exe)) unlink(p);
+        return;
+    }
+    if (AutostartMatchesExe(p, exe)) return;
+    snprintf(dir, sizeof dir, "%s/Library/LaunchAgents", home);
+    if (MkdirP(dir, 0755) != 0) return;
+    snprintf(tmp, sizeof tmp, "%s.tmp.%d", p, (int)getpid());
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    int ok = fprintf(f,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>Label</key><string>com.mnsky.mnpaper</string>\n"
+        "  <key>ProgramArguments</key><array><string>%s</string></array>\n"
+        "  <key>RunAtLoad</key><true/>\n"
+        "  <key>KeepAlive</key><false/>\n"
+        "</dict></plist>\n", exe) > 0;
+    if (!ok || fflush(f) || fsync(fileno(f)) || fclose(f) || rename(tmp, p)) {
+        unlink(tmp);
+        L("warning: could not write LaunchAgent %s", p);
+    }
 }
 
 static int ParseStrictInt(const char *s, int *out) {
@@ -459,8 +543,10 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
 @property (nonatomic, strong) dispatch_queue_t bakeQueue;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenuItem *showItem;
+@property (nonatomic, strong) NSMenuItem *presetMenu;
 @property (nonatomic, strong) NSMenuItem *shareItem;
 @property (nonatomic, strong) NSMenuItem *coverItem;
+@property (nonatomic, strong) NSMenuItem *autostartItem;
 @property (nonatomic, assign) int sockFd;
 @property (nonatomic, strong) dispatch_source_t sockSrc;
 @property (nonatomic, strong) dispatch_source_t termSrc;
@@ -469,6 +555,8 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
 
 @implementation MnPaperApp {
     int _lastTex[5];
+    EventHotKeyRef _hotKeyRef;
+    EventHandlerRef _hotKeyHandler;
 }
 
 - (NSRect)frameForScreen:(NSScreen *)screen {
@@ -633,11 +721,15 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
 }
 
 - (void)refreshMenu {
+    int activePreset = PaperMatchPreset(&g_s);
     self.showItem.state = g_s.master ? NSControlStateValueOn : NSControlStateValueOff;
     self.shareItem.state = g_s.share ? NSControlStateValueOn : NSControlStateValueOff;
     self.coverItem.state = (g_s.tbmode == TB_COVER) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.autostartItem.state = g_s.autostart ? NSControlStateValueOn : NSControlStateValueOff;
+    for (NSMenuItem *it in self.presetMenu.submenu.itemArray)
+        it.state = (it.tag == activePreset) ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *top in self.statusItem.menu.itemArray) {
-        if (!top.submenu) continue;
+        if (!top.submenu || top == self.presetMenu) continue;
         int cur = -1;
         switch (top.tag) {
         case 1: cur = g_s.intensity; break;
@@ -671,6 +763,8 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     }
     [self applyWindowState];
     [self queueAllBakes];
+    ApplyAutostart(g_s.autostart);
+    SyncAutostartFromDisk(&g_s);
     [self refreshMenu];
     if (save && !ConfigWrite(&g_s))
         L("warning: could not write settings to %s", ConfigPath() ?: "(unset)");
@@ -685,8 +779,15 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
 }
 
 - (void)onToggleShow:(id)sender { (void)sender; [self setMaster:!g_s.master source:"menu"]; }
+- (void)onPickPreset:(NSMenuItem *)it {
+    const PAPERPRESET *p = PaperPresetAt((int)it.tag);
+    if (!p) return;
+    PaperApplyPreset(&g_s, p);
+    [self applySettingsSave:1];
+}
 - (void)onToggleShare:(id)sender { (void)sender; g_s.share = !g_s.share; [self applySettingsSave:1]; }
 - (void)onToggleCover:(id)sender { (void)sender; g_s.tbmode = (g_s.tbmode == TB_COVER) ? TB_NOT_COVER : TB_COVER; [self applySettingsSave:1]; }
+- (void)onToggleAutostart:(id)sender { (void)sender; g_s.autostart = !g_s.autostart; [self applySettingsSave:1]; }
 - (void)onPickIntensity:(NSMenuItem *)it { g_s.intensity = (int)it.tag; [self applySettingsSave:1]; }
 - (void)onPickWarmth:(NSMenuItem *)it    { g_s.warmth = (int)it.tag; [self applySettingsSave:1]; }
 - (void)onPickGrain:(NSMenuItem *)it     { g_s.grain = (int)it.tag; [self applySettingsSave:1]; }
@@ -731,6 +832,19 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     self.showItem = [[NSMenuItem alloc] initWithTitle:@"Show paper" action:@selector(onToggleShow:) keyEquivalent:@""];
     self.showItem.target = self;
     [menu addItem:self.showItem];
+    self.presetMenu = [[NSMenuItem alloc] initWithTitle:@"Presets" action:nil keyEquivalent:@""];
+    NSMenu *psub = [[NSMenu alloc] initWithTitle:@"Presets"];
+    for (int i = 0; i < PAPER_PRESET_COUNT; i++) {
+        const PAPERPRESET *p = PaperPresetAt(i);
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:p->label]
+                                                    action:@selector(onPickPreset:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = i;
+        [psub addItem:it];
+    }
+    self.presetMenu.submenu = psub;
+    [menu addItem:self.presetMenu];
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItem:[self makeSubmenu:@"Strength" tag:1 labels:STRENGTH_NAMES values:STRENGTH_STEPS count:4 action:@selector(onPickIntensity:)]];
     [menu addItem:[self makeSubmenu:@"Warmth" tag:2 labels:WARMTH_NAMES values:WARMTH_STEPS count:4 action:@selector(onPickWarmth:)]];
@@ -744,6 +858,9 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     self.coverItem = [[NSMenuItem alloc] initWithTitle:@"Cover menu bar and Dock" action:@selector(onToggleCover:) keyEquivalent:@""];
     self.coverItem.target = self;
     [menu addItem:self.coverItem];
+    self.autostartItem = [[NSMenuItem alloc] initWithTitle:@"Start at login" action:@selector(onToggleAutostart:) keyEquivalent:@""];
+    self.autostartItem.target = self;
+    [menu addItem:self.autostartItem];
     NSMenuItem *edit = [[NSMenuItem alloc] initWithTitle:@"Edit settings file..." action:@selector(onEditConfig:) keyEquivalent:@""];
     edit.target = self;
     [menu addItem:edit];
@@ -882,12 +999,38 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     [self rebuildOverlays];
 }
 
+static OSStatus HotKeyCallback(EventHandlerCallRef next, EventRef ev, void *ud) {
+    (void)next; (void)ev;
+    MnPaperApp *app = (__bridge MnPaperApp *)ud;
+    if (app) [app setMaster:!g_s.master source:"hotkey"];
+    return noErr;
+}
+
+- (void)setupHotKey {
+    EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
+    if (InstallApplicationEventHandler(HotKeyCallback, 1, &spec,
+                                       (__bridge void *)self, &_hotKeyHandler) != noErr) {
+        L("hotkey: could not install event handler");
+        return;
+    }
+    EventHotKeyID hkid = { 'MNPR', 1 };
+    OSStatus st = RegisterEventHotKey(35 /* kVK_ANSI_P */,
+                                      controlKey | optionKey,
+                                      hkid,
+                                      GetApplicationEventTarget(),
+                                      0,
+                                      &_hotKeyRef);
+    if (st != noErr)
+        L("hotkey: Ctrl+Option+P unavailable (status %d)", (int)st);
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     self.overlays = [NSMutableArray array];
     self.bakeQueue = dispatch_queue_create("com.mnsky.mnpaper.bake", DISPATCH_QUEUE_SERIAL);
     [self setupIpcAndSignals];
     [self setupStatusItem];
+    [self setupHotKey];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onScreensChanged:)
                                                  name:NSApplicationDidChangeScreenParametersNotification
@@ -905,6 +1048,8 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
     atomic_store_explicit(&g_stopping, 1, memory_order_relaxed);
+    if (_hotKeyRef) { UnregisterEventHotKey(_hotKeyRef); _hotKeyRef = NULL; }
+    if (_hotKeyHandler) { RemoveEventHandler(_hotKeyHandler); _hotKeyHandler = NULL; }
     if (self.sockSrc) dispatch_source_cancel(self.sockSrc);
     if (self.sockFd >= 0) close(self.sockFd);
     const char *p = SockPath();
@@ -925,10 +1070,12 @@ static void Usage(void) {
         "  mnpaper --on|--off|--toggle\n"
         "  mnpaper --paper|--eink  e-ink is refused on macOS for now\n"
         "  mnpaper --set k=v ...   intensity|warmth|grain|fibre|blotch|share|tbmode|...\n"
+        "  mnpaper --preset NAME   subtle|wove|warm|newsprint|parchment|dark\n"
         "  mnpaper --status\n"
         "  mnpaper --quit\n"
         "  mnpaper --version\n"
         "  mnpaper --dump-tex out.bmp W H [bg]   headless texture render\n"
+        "  mnpaper --dump-rgba out.bgra W H      raw premultiplied BGRA render\n"
         "  mnpaper --log FILE\n",
         APP_VERSION);
 }
@@ -939,7 +1086,9 @@ int main(int argc, char **argv) {
         const char *set_extra_first = NULL;
         char *sets[MAX_SETS];
         char dump_tex[512] = "";
+        char dump_rgba[512] = "";
         int dump_w = 960, dump_h = 600, dump_bg = 235;
+        static char preset_kv[5][32];
 
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--log") && i + 1 < argc) {
@@ -969,6 +1118,39 @@ int main(int argc, char **argv) {
                     L("--dump-tex size/bg must be integers");
                     return 2;
                 }
+            } else if (!strcmp(argv[i], "--dump-rgba")) {
+                if (i + 3 >= argc) { Usage(); return 2; }
+                int dn = snprintf(dump_rgba, sizeof dump_rgba, "%s", argv[++i]);
+                if (dn <= 0 || (size_t)dn >= sizeof dump_rgba) {
+                    L("--dump-rgba output path too long");
+                    return 2;
+                }
+                const char *ws = argv[++i], *hs = argv[++i];
+                if (!ParseStrictInt(ws, &dump_w) || !ParseStrictInt(hs, &dump_h)) {
+                    L("--dump-rgba size must be integers");
+                    return 2;
+                }
+            } else if (!strcmp(argv[i], "--preset")) {
+                const PAPERPRESET *p;
+                if (i + 1 >= argc) {
+                    L("--preset needs a name (subtle|wove|warm|newsprint|parchment|dark)");
+                    return 2;
+                }
+                p = PaperFindPreset(argv[++i]);
+                if (!p) {
+                    L("--preset refused: unknown preset '%s'", argv[i]);
+                    return 2;
+                }
+                if (nsets + 5 > MAX_SETS) {
+                    L("--preset refused: --set batch full (max %d)", MAX_SETS);
+                    return 2;
+                }
+                snprintf(preset_kv[0], sizeof preset_kv[0], "intensity=%d", p->intensity);
+                snprintf(preset_kv[1], sizeof preset_kv[1], "warmth=%d", p->warmth);
+                snprintf(preset_kv[2], sizeof preset_kv[2], "grain=%d", p->grain);
+                snprintf(preset_kv[3], sizeof preset_kv[3], "fibre=%d", p->fibre);
+                snprintf(preset_kv[4], sizeof preset_kv[4], "blotch=%d", p->blotch);
+                for (int pk = 0; pk < 5; pk++) sets[nsets++] = preset_kv[pk];
             } else if (!strcmp(argv[i], "--set")) {
                 set_seen = 1;
                 if (i + 1 >= argc || argv[i + 1][0] == '-') bare_set = 1;
@@ -1016,19 +1198,26 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (dump_tex[0]) {
+        if (dump_tex[0] || dump_rgba[0]) {
             LoadSettings();
             for (int k = 0; k < nsets; k++) SetKeyValue(&g_s, sets[k]);
             ClampSettingsOf(&g_s);
             NormalizeMode(&g_s);
             if (dump_w <= 0 || dump_h <= 0 || dump_w > 16384 || dump_h > 16384 ||
-                dump_bg < 0 || dump_bg > 255) {
+                (dump_tex[0] && (dump_bg < 0 || dump_bg > 255))) {
                 L("dump size/bg out of range");
                 return 2;
             }
             unsigned char *px = malloc((size_t)dump_w * (size_t)dump_h * 4u);
             if (!px) return 2;
             BuildPaperFull(px, dump_w, dump_h, 1.f, &g_s, NULL);
+            if (dump_rgba[0]) {
+                int ok = DumpRgba(dump_rgba, px, dump_w, dump_h);
+                free(px);
+                if (!ok) { L("dump-rgba write failed: %s", dump_rgba); return 1; }
+                L("dump-rgba: %s (%dx%d, premul BGRA)", dump_rgba, dump_w, dump_h);
+                return 0;
+            }
             CompositeOver(px, dump_w, dump_h, dump_bg);
             int ok = DumpBmp(dump_tex, px, dump_w, dump_h);
             free(px);
@@ -1048,6 +1237,7 @@ int main(int argc, char **argv) {
         }
 
         LoadSettings();
+        SyncAutostartFromDisk(&g_s);
         for (int k = 0; k < nsets; k++) SetKeyValue(&g_s, sets[k]);
         ClampSettingsOf(&g_s);
         NormalizeMode(&g_s);
