@@ -12,6 +12,6 @@
  * tests/release_guard.py).
  */
 #define MNVER_MAJOR 2
-#define MNVER_MINOR 7
-#define MNVER_PATCH 31
-#define MNVER_STR   "2.7.31"
+#define MNVER_MINOR 8
+#define MNVER_PATCH 0
+#define MNVER_STR   "2.8.0"
