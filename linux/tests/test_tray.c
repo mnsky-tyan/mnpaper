@@ -58,11 +58,17 @@ void PAPERLOG(const char *fmt, ...) {
 /* The state the menu reflects, plus a count per callback, so a case can
  * tell "applied" from "not applied". */
 static int st_master = 1, st_intensity = 30, st_warmth = 45, st_autostart;
-static int st_grain = 4, st_fibre = 40, st_blotch = 30;
-static int n_show, n_intensity, n_warmth, n_autostart;
+static int st_grain = 4, st_fibre = 40, st_blotch = 30, st_preset = -1;
+static int n_show, n_preset, n_intensity, n_warmth, n_autostart;
 static int n_grain, n_fibre, n_blotch, n_editcfg, n_quit;
 
+static const char *const PRESET_LABELS[6] = {
+    "Subtle Matte", "Crisp Wove", "Warm Book",
+    "Cool Newsprint", "Aged Parchment", "Soft Dark",
+};
+
 static void cb_toggle_show(void) { n_show++; st_master = !st_master; }
+static void cb_apply_preset(int idx) { n_preset++; st_preset = idx; }
 static void cb_set_intensity(int v) { n_intensity++; st_intensity = v; }
 static void cb_set_warmth(int v) { n_warmth++; st_warmth = v; }
 static void cb_set_grain(int v) { n_grain++; st_grain = v; }
@@ -72,6 +78,11 @@ static void cb_toggle_autostart(void) { n_autostart++; st_autostart = !st_autost
 static void cb_edit_settings(void) { n_editcfg++; }
 static void cb_quit(void) { n_quit++; }
 static int cb_query_master(void) { return st_master; }
+static int cb_query_preset(void) { return st_preset; }
+static int cb_query_preset_count(void) { return 6; }
+static const char *cb_query_preset_label(int idx) {
+    return (idx >= 0 && idx < 6) ? PRESET_LABELS[idx] : NULL;
+}
 static int cb_query_intensity(void) { return st_intensity; }
 static int cb_query_warmth(void) { return st_warmth; }
 static int cb_query_grain(void) { return st_grain; }
@@ -80,10 +91,11 @@ static int cb_query_blotch(void) { return st_blotch; }
 static int cb_query_autostart(void) { return st_autostart; }
 
 static const struct TRAYCB g_cb = {
-    cb_toggle_show, cb_set_intensity, cb_set_warmth,
+    cb_toggle_show, cb_apply_preset, cb_set_intensity, cb_set_warmth,
     cb_set_grain, cb_set_fibre, cb_set_blotch, cb_toggle_autostart,
     cb_edit_settings, cb_quit,
-    cb_query_master, cb_query_intensity, cb_query_warmth,
+    cb_query_master, cb_query_preset, cb_query_preset_count, cb_query_preset_label,
+    cb_query_intensity, cb_query_warmth,
     cb_query_grain, cb_query_fibre, cb_query_blotch, cb_query_autostart
 };
 
@@ -996,7 +1008,7 @@ int main(void) {
               "layout: the reply carries the root item");
         CHECK(rootid == 0, "layout: the root item is id 0");
         CHECK(nprops > 0, "layout: the root item carries its properties");
-        CHECK(nchildren == 12, "layout: the root carries every row of the menu");
+        CHECK(nchildren == 13, "layout: the root carries every row of the menu");
         CHECK(firstid == ID_SHOW, "layout: the first row is the Show paper toggle");
         CHECK(strcmp(label, "Show paper") == 0,
               "layout: the first row carries its label");
@@ -1013,6 +1025,7 @@ int main(void) {
     {
         static const struct { int id; const char *firstrow; int base;
                               int nrow; } subs[] = {
+            { 13, "Subtle Matte", 160, 6 },  /* Presets */
             { 4,  "Cool (10)", 40, 4 },  /* Warmth: labels are the preset names */
             { 10, "2",  100, 10 },       /* Grain  */
             { 11, "0",  120, 10 },       /* Fibre  */

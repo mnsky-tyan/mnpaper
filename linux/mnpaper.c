@@ -626,7 +626,8 @@ struct OUT {
     size_t map_bytes;                   /* all three buffers together  */
     struct wl_shm_pool *pool;
     struct wl_buffer *tex[2];           /* double-buffered texture     */
-    struct wl_buffer *hbuf;             /* transparent                 */
+    struct wl_buffer *hbuf;             /* transparent (1x1 via viewport) */
+    int hbuf_small;                     /* 1 when hbuf is 1x1 (4 bytes)   */
     int tex_pending[2], hbuf_pending;   /* commits the compositor still owns:
                                          * a buffer may be handed out again only
                                          * when its count is back to zero */
@@ -843,16 +844,13 @@ static void BufferGeometry(struct OUT *o, int lw, int lh, int scale,
  * presented with is always stated by the same commit that presents it -
  * nothing about the paper's geometry then depends on state left over from an
  * earlier commit. */
-static void ApplySurfaceScale(struct OUT *o) {
+static void ApplySurfaceScale(struct OUT *o, int is_clear) {
     if (!o->tex[0]) return;
-    if (UseFractionalScale(o)) {
-        if (!o->vp) {              /* surviving integer set: state its scale */
-            if (g_comp_version >= 3)
-                wl_surface_set_buffer_scale(o->sfc, o->bscale);
-            return;
-        }
+    if (o->vp) {
+        int sw = (is_clear && o->hbuf_small) ? 1 : o->w;
+        int sh = (is_clear && o->hbuf_small) ? 1 : o->h;
         wp_viewport_set_source(o->vp, 0, 0,
-                               wl_fixed_from_int(o->w), wl_fixed_from_int(o->h));
+                               wl_fixed_from_int(sw), wl_fixed_from_int(sh));
         wp_viewport_set_destination(o->vp, o->lw, o->lh);
         wl_surface_set_buffer_scale(o->sfc, 1);
     } else if (g_comp_version >= 3) {
@@ -887,48 +885,57 @@ static void BufferResize(struct OUT *o, int lw, int lh, int scale) {
     if (o->tex[0] && o->tex[1] && o->hbuf && o->lw == lw && o->lh == lh &&
         o->bscale == bscale && o->w == bw && o->h == bh) return;
 
-    bytes = (size_t)bw * (size_t)bh * 4u;
-    fd = ShmFdFor(bytes * 3);
-    if (fd < 0) {
-        L("output %d: shm allocation for %dx%d failed - output left untextured",
-          o->idx, bw, bh);
-        return;
-    }
-    data = mmap(NULL, bytes * 3, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (data == MAP_FAILED) {
-        close(fd);
-        L("output %d: mmap failed - output left untextured", o->idx);
-        return;
-    }
-    memset((char *)data + bytes * 2, 0, bytes);   /* the transparent buffer */
-    pool = wl_shm_create_pool(g_shm, fd, (int32_t)(bytes * 3));
-    tex0 = wl_shm_pool_create_buffer(pool, 0, bw, bh,
-                                     bw * 4, WL_SHM_FORMAT_ARGB8888);
-    tex1 = wl_shm_pool_create_buffer(pool, (int32_t)bytes, bw, bh,
-                                     bw * 4, WL_SHM_FORMAT_ARGB8888);
-    hbuf = wl_shm_pool_create_buffer(pool, (int32_t)(bytes * 2), bw, bh,
-                                     bw * 4, WL_SHM_FORMAT_ARGB8888);
-    wl_buffer_add_listener(tex0, &BufferListener, o);
-    wl_buffer_add_listener(tex1, &BufferListener, o);
-    wl_buffer_add_listener(hbuf, &BufferListener, o);
-    /* the whole old set (all three buffers share one mapping) is retired together */
-    RetireCurrentSet(o);
-    RetireSweep(o);             /* live surface: free it, or arm a callback */
-    o->fd = fd;
-    o->data = data;
-    o->map_bytes = bytes * 3;
-    o->pool = pool; o->tex[0] = tex0; o->tex[1] = tex1; o->hbuf = hbuf;
-    o->tex_pending[0] = o->tex_pending[1] = o->hbuf_pending = 0;
-    o->attached = HALF_NONE;                /* the old buffer is retired */
-    o->attached_slot = -1;
-    o->active_tex = -1;                     /* neither texture buffer holds a bake yet */
-    o->lw = lw; o->lh = lh;
-    o->w = bw; o->h = bh; o->bscale = bscale;
-    o->baked_gen = 0;
-
-    if (UseFractionalScale(o) && !o->vp)
+    if (g_vp && !o->vp)
         o->vp = wp_viewporter_get_viewport(g_vp, o->sfc);
-    ApplySurfaceScale(o);
+
+    bytes = (size_t)bw * (size_t)bh * 4u;
+    {
+        int hsmall = (o->vp != NULL);
+        size_t hbytes = hsmall ? 4u : bytes;
+        size_t total = bytes * 2u + hbytes;
+        fd = ShmFdFor(total);
+        if (fd < 0) {
+            L("output %d: shm allocation for %dx%d failed - output left untextured",
+              o->idx, bw, bh);
+            return;
+        }
+        data = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            close(fd);
+            L("output %d: mmap failed - output left untextured", o->idx);
+            return;
+        }
+        memset((char *)data + bytes * 2u, 0, hbytes);   /* transparent buffer */
+        pool = wl_shm_create_pool(g_shm, fd, (int32_t)total);
+        tex0 = wl_shm_pool_create_buffer(pool, 0, bw, bh,
+                                         bw * 4, WL_SHM_FORMAT_ARGB8888);
+        tex1 = wl_shm_pool_create_buffer(pool, (int32_t)bytes, bw, bh,
+                                         bw * 4, WL_SHM_FORMAT_ARGB8888);
+        hbuf = wl_shm_pool_create_buffer(pool, (int32_t)(bytes * 2u),
+                                         hsmall ? 1 : bw, hsmall ? 1 : bh,
+                                         hsmall ? 4 : bw * 4,
+                                         WL_SHM_FORMAT_ARGB8888);
+        wl_buffer_add_listener(tex0, &BufferListener, o);
+        wl_buffer_add_listener(tex1, &BufferListener, o);
+        wl_buffer_add_listener(hbuf, &BufferListener, o);
+        /* the whole old set (all three buffers share one mapping) is retired together */
+        RetireCurrentSet(o);
+        RetireSweep(o);             /* live surface: free it, or arm a callback */
+        o->fd = fd;
+        o->data = data;
+        o->map_bytes = total;
+        o->pool = pool; o->tex[0] = tex0; o->tex[1] = tex1; o->hbuf = hbuf;
+        o->hbuf_small = hsmall;
+        o->tex_pending[0] = o->tex_pending[1] = o->hbuf_pending = 0;
+        o->attached = HALF_NONE;                /* the old buffer is retired */
+        o->attached_slot = -1;
+        o->active_tex = -1;                     /* neither texture buffer holds a bake yet */
+        o->lw = lw; o->lh = lh;
+        o->w = bw; o->h = bh; o->bscale = bscale;
+        o->baked_gen = 0;
+    }
+
+    ApplySurfaceScale(o, 1);
 }
 
 /* Make the surface show the buffer master asks for, right now.  The surface
@@ -959,12 +966,17 @@ static void AttachCurrentBuffer(struct OUT *o) {
     o->attached = want;
     o->attached_slot = want_slot;
     (*pending)++;
-    ApplySurfaceScale(o);          /* the mapping travels with the buffer */
-    wl_surface_attach(o->sfc, buf, 0, 0);
-    if (g_comp_version >= 4)
-        wl_surface_damage_buffer(o->sfc, 0, 0, o->w, o->h);
-    else
-        wl_surface_damage(o->sfc, 0, 0, o->lw, o->lh);
+    {
+        int is_clear = (want == HALF_CLEAR);
+        ApplySurfaceScale(o, is_clear);          /* the mapping travels with the buffer */
+        wl_surface_attach(o->sfc, buf, 0, 0);
+        if (g_comp_version >= 4)
+            wl_surface_damage_buffer(o->sfc, 0, 0,
+                                     (is_clear && o->hbuf_small) ? 1 : o->w,
+                                     (is_clear && o->hbuf_small) ? 1 : o->h);
+        else
+            wl_surface_damage(o->sfc, 0, 0, o->lw, o->lh);
+    }
     wl_surface_commit(o->sfc);
 }
 
@@ -1057,7 +1069,7 @@ static void PresentBake(struct OUT *o, const unsigned char *px) {
         o->attached = HALF_TEX;
         o->attached_slot = slot;
         o->tex_pending[slot]++;          /* until the compositor returns it */
-        ApplySurfaceScale(o);          /* the mapping travels with the buffer */
+        ApplySurfaceScale(o, 0);          /* the mapping travels with the buffer */
         wl_surface_attach(o->sfc, o->tex[slot], 0, 0);
         if (g_comp_version >= 4)
             wl_surface_damage_buffer(o->sfc, 0, 0, o->w, o->h);
@@ -1504,6 +1516,18 @@ static void SetMode(int mode) {
  * the SetMaster/ApplySettings paths, so one choke point keeps the screen,
  * the config and the menu checkmarks in agreement. */
 static void MenuToggleShow(void)      { SetMaster(!g_s.master, "tray menu"); }
+static void MenuApplyPreset(int idx)  {
+    const PAPERPRESET *p = PaperPresetAt(idx);
+    if (!p) return;
+    PaperApplyPreset(&g_s, p);
+    ApplySettings(1);
+}
+static int MenuQueryPreset(void)      { return PaperMatchPreset(&g_s); }
+static int MenuQueryPresetCount(void) { return PAPER_PRESET_COUNT; }
+static const char *MenuQueryPresetLabel(int idx) {
+    const PAPERPRESET *p = PaperPresetAt(idx);
+    return p ? p->label : NULL;
+}
 static void MenuSetIntensity(int v)   { g_s.intensity = v; ApplySettings(1); }
 static void MenuSetWarmth(int v)      { g_s.warmth = v; ApplySettings(1); }
 static void MenuSetGrain(int v)       { g_s.grain = v; ApplySettings(1); }
@@ -1544,10 +1568,11 @@ static int MenuQueryBlotch(void)      { return g_s.blotch; }
 static int MenuQueryAutostart(void)   { return g_s.autostart; }
 
 static const struct TRAYCB g_traycb = {
-    MenuToggleShow, MenuSetIntensity, MenuSetWarmth,
+    MenuToggleShow, MenuApplyPreset, MenuSetIntensity, MenuSetWarmth,
     MenuSetGrain, MenuSetFibre, MenuSetBlotch, MenuToggleAutostart,
     MenuEditConfig, MenuQuit,
-    MenuQueryMaster, MenuQueryIntensity, MenuQueryWarmth,
+    MenuQueryMaster, MenuQueryPreset, MenuQueryPresetCount, MenuQueryPresetLabel,
+    MenuQueryIntensity, MenuQueryWarmth,
     MenuQueryGrain, MenuQueryFibre, MenuQueryBlotch, MenuQueryAutostart,
 };
 
@@ -1932,6 +1957,16 @@ static int DumpBmp(const char *path, const unsigned char *bgra, int w, int h) {
     return ok;
 }
 
+static int DumpRgba(const char *path, const unsigned char *bgra, int w, int h) {
+    size_t total = (size_t)w * (size_t)h * 4u;
+    FILE *f = fopen(path, "wb");
+    int ok = 1;
+    if (!f) return 0;
+    if (fwrite(bgra, 1, total, f) != total) ok = 0;
+    if (fclose(f)) ok = 0;
+    return ok;
+}
+
 /* -------------------------------------------------- worker results pump --- */
 
 static void WorkerResultsReady(void) {
@@ -1998,9 +2033,11 @@ static void Usage(void) {
         "  mnpaper --on|--off|--toggle\n"
         "  mnpaper --paper|--eink  e-ink is refused on Wayland for now\n"
         "  mnpaper --set k=v ...   intensity|warmth|grain|fibre|blotch|share|master|...\n"
+        "  mnpaper --preset NAME   subtle|wove|warm|newsprint|parchment|dark\n"
         "  mnpaper --status\n"
         "  mnpaper --quit\n"
         "  mnpaper --dump-tex out.bmp W H [bg]   headless texture render\n"
+        "  mnpaper --dump-rgba out.bgra W H      raw premultiplied BGRA render\n"
         "  mnpaper --log FILE\n",
         APP_VERSION);
 }
@@ -2015,7 +2052,9 @@ int main(int argc, char **argv) {
     char *sets[MAX_SETS];
     int nsets = 0;
     char dump_tex[512] = "";
+    char dump_rgba[512] = "";
     int dump_w = 960, dump_h = 600, dump_bg = 235;
+    static char preset_kv[5][32];
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--log") && i + 1 < argc) {
@@ -2041,6 +2080,41 @@ int main(int argc, char **argv) {
                 L("--dump-tex size/bg must be integers");
                 return 2;
             }
+        } else if (!strcmp(argv[i], "--dump-rgba")) {
+            const char *ws, *hs;
+            if (i + 3 >= argc) {
+                L("--dump-rgba needs an output file, a width and a height");
+                Usage();
+                return 2;
+            }
+            snprintf(dump_rgba, sizeof dump_rgba, "%s", argv[++i]);
+            ws = argv[++i];
+            hs = argv[++i];
+            if (!ParseStrictInt(ws, &dump_w) || !ParseStrictInt(hs, &dump_h)) {
+                L("--dump-rgba size must be integers");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--preset")) {
+            const PAPERPRESET *p;
+            if (i + 1 >= argc) {
+                L("--preset needs a name (subtle|wove|warm|newsprint|parchment|dark)");
+                return 2;
+            }
+            p = PaperFindPreset(argv[++i]);
+            if (!p) {
+                L("--preset refused: unknown preset '%s' (expected subtle|wove|warm|newsprint|parchment|dark)", argv[i]);
+                return 2;
+            }
+            if (nsets + 5 > MAX_SETS) {
+                L("--preset refused: --set batch full (max %d)", MAX_SETS);
+                return 2;
+            }
+            snprintf(preset_kv[0], sizeof preset_kv[0], "intensity=%d", p->intensity);
+            snprintf(preset_kv[1], sizeof preset_kv[1], "warmth=%d", p->warmth);
+            snprintf(preset_kv[2], sizeof preset_kv[2], "grain=%d", p->grain);
+            snprintf(preset_kv[3], sizeof preset_kv[3], "fibre=%d", p->fibre);
+            snprintf(preset_kv[4], sizeof preset_kv[4], "blotch=%d", p->blotch);
+            for (int pk = 0; pk < 5; pk++) sets[nsets++] = preset_kv[pk];
         } else if (!strcmp(argv[i], "--set")) {
             set_seen = 1;
             if (i + 1 >= argc || argv[i + 1][0] == '-') bare_set = 1;
@@ -2079,7 +2153,7 @@ int main(int argc, char **argv) {
           "--set warmth=45)");
         return 2;
     }
-    if (!dump_tex[0]) {
+    if (!dump_tex[0] && !dump_rgba[0]) {
         SETTINGS probe = PaperDefaultSettings();
         int k;
         for (k = 0; k < nsets; k++) {
@@ -2101,7 +2175,7 @@ int main(int argc, char **argv) {
     }
 
     /* ---- headless texture dump: no display, no compositor ---- */
-    if (dump_tex[0]) {
+    if (dump_tex[0] || dump_rgba[0]) {
         unsigned char *px;
         LoadSettings();
         if (nsets) {
@@ -2116,13 +2190,23 @@ int main(int argc, char **argv) {
             L("dump size out of range: %dx%d", dump_w, dump_h);
             return 2;
         }
-        if (dump_bg < 0 || dump_bg > 255) {
+        if (dump_tex[0] && (dump_bg < 0 || dump_bg > 255)) {
             L("dump bg out of range: %d (expected 0-255)", dump_bg);
             return 2;
         }
         px = malloc((size_t)dump_w * dump_h * 4);
         if (!px) { L("out of memory"); return 2; }
         BuildPaperFull(px, dump_w, dump_h, 1.f, &g_s, NULL);
+        if (dump_rgba[0]) {
+            if (!DumpRgba(dump_rgba, px, dump_w, dump_h)) {
+                L("dump-rgba write failed: %s", dump_rgba);
+                free(px);
+                return 1;
+            }
+            free(px);
+            L("dump-rgba: %s (%dx%d, premul BGRA)", dump_rgba, dump_w, dump_h);
+            return 0;
+        }
         CompositeOver(px, dump_w, dump_h, dump_bg);
         if (!DumpBmp(dump_tex, px, dump_w, dump_h)) {
             L("dump write failed: %s", dump_tex);
