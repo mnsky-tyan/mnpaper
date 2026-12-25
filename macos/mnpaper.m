@@ -102,12 +102,32 @@ static const char *ConfigPath(void) {
     return path;
 }
 
+static int MkdirP(const char *dir, mode_t mode) {
+    char tmp[600];
+    size_t len;
+    char *p;
+    if (!dir || !*dir) return -1;
+    len = strlen(dir);
+    if (len >= sizeof tmp) return -1;
+    memcpy(tmp, dir, len + 1);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = 0;
+    for (p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(tmp, mode) && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, mode) && errno != EEXIST) return -1;
+    return 0;
+}
+
 static int ConfigWrite(const SETTINGS *s) {
     const char *dir = ConfigDir(), *path = ConfigPath();
     char tmp[700];
     FILE *f;
     if (!dir || !path) return 0;
-    if (mkdir(dir, 0755) && errno != EEXIST) return 0;
+    if (MkdirP(dir, 0755) != 0) return 0;
     snprintf(tmp, sizeof tmp, "%s/settings.conf.tmp.%d", dir, (int)getpid());
     f = fopen(tmp, "w");
     if (!f) return 0;
@@ -215,23 +235,43 @@ static const struct { const char *flag, *proto; int cmd; } CMD_TABLE[] = {
 };
 #define CMD_TABLE_N ((int)(sizeof CMD_TABLE / sizeof CMD_TABLE[0]))
 
-static const char *SockPath(void) {
+static int CheckPrivateDir(const char *dir, int create) {
+    struct stat st;
+    if (create && mkdir(dir, 0700) && errno != EEXIST) return 0;
+    if (lstat(dir, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if (st.st_uid != getuid()) return 0;
+    if ((st.st_mode & 0077) != 0) return 0;
+    return 1;
+}
+
+static const char *SockPathCreate(int create) {
     static char path[104];
     const char *rt = getenv("XDG_RUNTIME_DIR");
     int n;
-    if (rt && *rt)
+    if (rt && *rt) {
         n = snprintf(path, sizeof path, "%s/mnpaper.sock", rt);
-    else
-        n = snprintf(path, sizeof path, "/tmp/mnpaper-%lu.sock", (unsigned long)getuid());
+    } else {
+        char dir[80];
+        n = snprintf(dir, sizeof dir, "/tmp/mnpaper-%lu", (unsigned long)getuid());
+        if (n <= 0 || (size_t)n >= sizeof dir) return NULL;
+        if (!CheckPrivateDir(dir, create)) return NULL;
+        n = snprintf(path, sizeof path, "%s/mnpaper.sock", dir);
+    }
     if (n <= 0 || (size_t)n >= sizeof path) return NULL;
     return path;
 }
 
+static const char *SockPath(void) {
+    return SockPathCreate(0);
+}
+
 static int SockStart(void) {
     struct sockaddr_un addr;
-    const char *path = SockPath();
-    int fd;
-    if (!path) { L("command socket path too long"); return -1; }
+    const char *path = SockPathCreate(1);
+    mode_t old_mask;
+    int fd, br;
+    if (!path) { L("command socket path unavailable or unsafe"); return -1; }
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -239,7 +279,10 @@ static int SockStart(void) {
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof addr)) {
+    old_mask = umask(0077);
+    br = bind(fd, (struct sockaddr *)&addr, sizeof addr);
+    umask(old_mask);
+    if (br) {
         if (errno != EADDRINUSE) { close(fd); return -1; }
         int c = socket(AF_UNIX, SOCK_STREAM, 0);
         int alive = 0;
@@ -249,8 +292,12 @@ static int SockStart(void) {
         }
         if (alive) { close(fd); return -2; }
         unlink(path);
-        if (bind(fd, (struct sockaddr *)&addr, sizeof addr)) { close(fd); return -2; }
+        old_mask = umask(0077);
+        br = bind(fd, (struct sockaddr *)&addr, sizeof addr);
+        umask(old_mask);
+        if (br) { close(fd); return -2; }
     }
+    chmod(path, 0600);
     if (listen(fd, 4)) { close(fd); return -1; }
     return fd;
 }
@@ -272,11 +319,18 @@ static int SendToRunning(int argc, char **argv, char **sets, int nsets) {
         close(fd);
         return 2;
     }
-    for (k = 0; k < nsets; k++)
-        len += (size_t)snprintf(req + len, sizeof req - len, "set %s\n", sets[k]);
+    for (k = 0; k < nsets; k++) {
+        int n = snprintf(req + len, sizeof req - len, "set %s\n", sets[k]);
+        if (n > 0 && (size_t)n < sizeof req - len) len += (size_t)n;
+        else dropped++;
+    }
     if (nsets) {
-        memcpy(req + len, "apply\n", 6);
-        len += 6;
+        if (sizeof req - len > 6) {
+            memcpy(req + len, "apply\n", 6);
+            len += 6;
+        } else {
+            dropped++;
+        }
     }
     for (i = 1; i < argc; i++) {
         for (k = 0; k < CMD_TABLE_N; k++) {
@@ -502,7 +556,9 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
             [self rebuildOverlays];
             return;
         }
-        [ov.window setSharingType:(g_s.share ? NSWindowSharingReadOnly : NSWindowSharingNone)];
+        NSWindowSharingType wantShare = g_s.share ? NSWindowSharingReadOnly : NSWindowSharingNone;
+        if (ov.window.sharingType != wantShare)
+            [ov.window setSharingType:wantShare];
         if (g_s.master) [ov.window orderFrontRegardless];
         else [ov.window orderOut:nil];
     }
@@ -640,6 +696,7 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     (void)sender;
     const char *p = ConfigPath();
     if (!p) return;
+    if (access(p, F_OK) != 0 && !ConfigWrite(&g_s)) return;
     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:p]]];
 }
 - (void)onQuit:(id)sender {
@@ -704,8 +761,9 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     size_t len = 0;
     int sets = 0;
     fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL, 0) & ~O_NONBLOCK);
-    struct timeval tv = { 2, 0 };
+    struct timeval tv = { 1, 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     for (;;) {
         if (len >= sizeof buf - 1) { FdSend(cfd, "err overflow\n"); break; }
         ssize_t n = read(cfd, buf + len, sizeof buf - 1 - len);
@@ -714,9 +772,16 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
         buf[len] = 0;
         char *p = buf, *end = buf + len, *nl;
         while ((nl = memchr(p, '\n', (size_t)(end - p)))) {
+            if (memchr(p, '\0', (size_t)(nl - p))) {
+                FdSend(cfd, "err bad-byte\n");
+                p = nl + 1;
+                continue;
+            }
             *nl = 0;
             char *line = p;
             p = nl + 1;
+            char *le = line + strlen(line);
+            while (le > line && (le[-1] == '\r' || le[-1] == ' ' || le[-1] == '\t')) *--le = 0;
             while (*line == ' ' || *line == '\t') line++;
             L("ipc: %s", line);
             if (!strcmp(line, "status")) {
@@ -728,7 +793,7 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
                 for (NSUInteger i = 0; i < self.overlays.count; i++) {
                     MnOverlay *ov = self.overlays[i];
                     FdSend(cfd, "output %s %dx%d scale %.2f baked_gen %d\n",
-                           ov.name.UTF8String, ov.bw, ov.bh, (double)ov.backingScale, ov.bakedGen);
+                           ov.name.UTF8String ?: "display", ov.bw, ov.bh, (double)ov.backingScale, ov.bakedGen);
                 }
                 FdSend(cfd, "outputs %lu\n.\n", (unsigned long)self.overlays.count);
             } else if (!strcmp(line, "quit")) {
@@ -844,7 +909,6 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     if (self.sockFd >= 0) close(self.sockFd);
     const char *p = SockPath();
     if (p) unlink(p);
-    ConfigWrite(&g_s);
     for (MnOverlay *ov in self.overlays) {
         [ov.window orderOut:nil];
         [ov.window close];
@@ -879,7 +943,7 @@ int main(int argc, char **argv) {
 
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--log") && i + 1 < argc) {
-                int fd = open(argv[++i], O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+                int fd = open(argv[++i], O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
                 if (fd >= 0) {
                     paper_log_file = fdopen(fd, "a");
                     if (!paper_log_file) close(fd);
@@ -893,7 +957,11 @@ int main(int argc, char **argv) {
                 return 0;
             } else if (!strcmp(argv[i], "--dump-tex")) {
                 if (i + 3 >= argc) { Usage(); return 2; }
-                snprintf(dump_tex, sizeof dump_tex, "%s", argv[++i]);
+                int dn = snprintf(dump_tex, sizeof dump_tex, "%s", argv[++i]);
+                if (dn <= 0 || (size_t)dn >= sizeof dump_tex) {
+                    L("--dump-tex output path too long");
+                    return 2;
+                }
                 const char *ws = argv[++i], *hs = argv[++i];
                 const char *bs = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : NULL;
                 if (!ParseStrictInt(ws, &dump_w) || !ParseStrictInt(hs, &dump_h) ||
@@ -928,7 +996,7 @@ int main(int argc, char **argv) {
             L("--set needs at least one key=value pair");
             return 2;
         }
-        if (!dump_tex[0]) {
+        {
             SETTINGS probe = PaperDefaultSettings();
             for (int k = 0; k < nsets; k++) {
                 if (strlen(sets[k]) >= STAGE_MAX) {
