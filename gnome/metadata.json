@@ -1,0 +1,8 @@
+{
+  "uuid": "mnpaper@mnsky",
+  "name": "mnPaper",
+  "description": "Minimalist procedural paper texture overlay powered by the shared mnPaper C binary (no background daemon).",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/mnsky-tyan/mnpaper",
+  "version": 1
+}

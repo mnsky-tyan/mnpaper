@@ -906,12 +906,39 @@ static void TestConfigRoundTrip(void) {
     CHECK(back.panelgap == 96, "config: the chosen panelgap is kept");
 }
 
+static void TestPresets(void) {
+    int i, j;
+    CHECK(PAPER_PRESET_COUNT == 6, "presets: six curated presets defined");
+    CHECK(PaperFindPreset("warm") != NULL, "presets: lookup by id works");
+    CHECK(PaperFindPreset("WARM") != NULL, "presets: lookup is case-insensitive");
+    CHECK(PaperFindPreset("nope") == NULL, "presets: unknown id returns NULL");
+    for (i = 0; i < PAPER_PRESET_COUNT; i++) {
+        SETTINGS s = PaperDefaultSettings();
+        const PAPERPRESET *p = PaperPresetAt(i);
+        CHECK(p != NULL && p->id && p->label, "presets: valid preset entry");
+        PaperApplyPreset(&s, p);
+        ClampSettingsOf(&s);
+        CHECK(PaperMatchPreset(&s) == i, "presets: round-trip match succeeds");
+        CHECK(s.intensity == p->intensity && s.warmth == p->warmth &&
+              s.grain == p->grain && s.fibre == p->fibre && s.blotch == p->blotch,
+              "presets: values lie within clamp bounds");
+        for (j = i + 1; j < PAPER_PRESET_COUNT; j++) {
+            const PAPERPRESET *q = PaperPresetAt(j);
+            int same = (p->intensity == q->intensity && p->warmth == q->warmth &&
+                        p->grain == q->grain && p->fibre == q->fibre &&
+                        p->blotch == q->blotch);
+            CHECK(!same, "presets: each preset is distinct");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     TestEinkNotRepresentable();
     TestPanelgapMigration();
     TestConfigRoundTrip();
     TestDefaultsAndClamp();
+    TestPresets();
     TestSetKeyValueGrammar();
     TestBakeDeterminismAndValidity();
     TestTextureIsActuallyVisible();
