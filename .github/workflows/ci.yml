@@ -45,7 +45,8 @@ jobs:
           ./mnpaper --dump-tex "$RUNNER_TEMP/linux-asan-dump.bmp" 320 200 235
           ./mnpaper --dump-rgba "$RUNNER_TEMP/linux-asan.bgra" 64 48 --preset warm
           test "$(wc -c < "$RUNNER_TEMP/linux-asan.bgra")" -eq $((64 * 48 * 4))
-          cp "$RUNNER_TEMP/mnpaper-linux-release" mnpaper
+          rm -f mnpaper
+          mv "$RUNNER_TEMP/mnpaper-linux-release" mnpaper
 
       - name: Validate GNOME Shell extension metadata and syntax
         run: |
