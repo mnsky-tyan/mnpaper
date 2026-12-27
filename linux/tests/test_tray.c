@@ -58,8 +58,8 @@ void PAPERLOG(const char *fmt, ...) {
 /* The state the menu reflects, plus a count per callback, so a case can
  * tell "applied" from "not applied". */
 static int st_master = 1, st_intensity = 30, st_warmth = 45, st_autostart;
-static int st_grain = 4, st_fibre = 40, st_blotch = 30, st_preset = -1;
-static int n_show, n_preset, n_intensity, n_warmth, n_autostart;
+static int st_grain = 4, st_fibre = 40, st_blotch = 30, st_preset = -1, st_cover = 0;
+static int n_show, n_preset, n_intensity, n_warmth, n_autostart, n_cover;
 static int n_grain, n_fibre, n_blotch, n_editcfg, n_quit;
 
 static const char *const PRESET_LABELS[6] = {
@@ -75,6 +75,7 @@ static void cb_set_grain(int v) { n_grain++; st_grain = v; }
 static void cb_set_fibre(int v) { n_fibre++; st_fibre = v; }
 static void cb_set_blotch(int v) { n_blotch++; st_blotch = v; }
 static void cb_toggle_autostart(void) { n_autostart++; st_autostart = !st_autostart; }
+static void cb_toggle_cover(void) { n_cover++; st_cover = !st_cover; }
 static void cb_edit_settings(void) { n_editcfg++; }
 static void cb_quit(void) { n_quit++; }
 static int cb_query_master(void) { return st_master; }
@@ -88,15 +89,16 @@ static int cb_query_warmth(void) { return st_warmth; }
 static int cb_query_grain(void) { return st_grain; }
 static int cb_query_fibre(void) { return st_fibre; }
 static int cb_query_blotch(void) { return st_blotch; }
+static int cb_query_cover(void) { return st_cover; }
 static int cb_query_autostart(void) { return st_autostart; }
 
 static const struct TRAYCB g_cb = {
     cb_toggle_show, cb_apply_preset, cb_set_intensity, cb_set_warmth,
-    cb_set_grain, cb_set_fibre, cb_set_blotch, cb_toggle_autostart,
+    cb_set_grain, cb_set_fibre, cb_set_blotch, cb_toggle_autostart, cb_toggle_cover,
     cb_edit_settings, cb_quit,
     cb_query_master, cb_query_preset, cb_query_preset_count, cb_query_preset_label,
     cb_query_intensity, cb_query_warmth,
-    cb_query_grain, cb_query_fibre, cb_query_blotch, cb_query_autostart
+    cb_query_grain, cb_query_fibre, cb_query_blotch, cb_query_cover, cb_query_autostart
 };
 
 /* Menu ids the test uses: the "Show paper" toggle, the first row of each
@@ -1008,7 +1010,7 @@ int main(void) {
               "layout: the reply carries the root item");
         CHECK(rootid == 0, "layout: the root item is id 0");
         CHECK(nprops > 0, "layout: the root item carries its properties");
-        CHECK(nchildren == 13, "layout: the root carries every row of the menu");
+        CHECK(nchildren == 9, "layout: the root carries every row of the menu");
         CHECK(firstid == ID_SHOW, "layout: the first row is the Show paper toggle");
         CHECK(strcmp(label, "Show paper") == 0,
               "layout: the first row carries its label");
@@ -1024,12 +1026,13 @@ int main(void) {
      * label together pin the base and the ordering. */
     {
         static const struct { int id; const char *firstrow; int base;
-                              int nrow; } subs[] = {
-            { 13, "Subtle Matte", 160, 6 },  /* Presets */
-            { 4,  "Cool (10)", 40, 4 },  /* Warmth: labels are the preset names */
-            { 10, "2",  100, 10 },       /* Grain  */
-            { 11, "0",  120, 10 },       /* Fibre  */
-            { 12, "0",  140, 10 },       /* Blotch */
+                              int nrow; int is_nested; } subs[] = {
+            { 14, "Strength", 2, 5, 1 }, /* Tune submenu (children are submenus) */
+            { 13, "Subtle Matte", 160, 6, 0 },  /* Presets */
+            { 4,  "Cool (10)", 40, 4, 0 },  /* Warmth: labels are the preset names */
+            { 10, "2",  100, 10, 0 },       /* Grain  */
+            { 11, "0",  120, 10, 0 },       /* Fibre  */
+            { 12, "0",  140, 10, 0 },       /* Blotch */
         };
         int k;
         for (k = 0; k < (int)(sizeof subs / sizeof subs[0]); k++) {
@@ -1060,8 +1063,11 @@ int main(void) {
                 CHECK(sscanf(out, "OK %u %d %d %d %d \"%127[^\"]\"", &r2,
                              &cid, &cprops, &ckids, &cfirst, clabel) == 6,
                       "submenu: a leaf row answers GetLayout");
-                CHECK(cid == firstid, "submenu: the leaf is itself");
-                CHECK(ckids == 0, "submenu: a leaf row has no children");
+                CHECK(cid == firstid, "submenu: the child answers for itself");
+                if (subs[k].is_nested)
+                    CHECK(ckids == 4, "submenu: Tune->Strength lists 4 steps");
+                else
+                    CHECK(ckids == 0, "submenu: a leaf row has no children");
             }
         }
     }

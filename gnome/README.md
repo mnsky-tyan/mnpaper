@@ -15,8 +15,12 @@ background daemon and no duplicated noise engine in JavaScript.
 Top-bar panel menu only (no separate settings window):
 
 - **Show paper** toggle
-- **Presets**: Subtle Matte, Crisp Wove, Warm Book, Cool Newsprint, Aged Parchment, Soft Dark
+- **Presets**: Subtle Matte, Crisp Wove, Warm Book, Cool Newsprint, Aged Parchment, Soft Dark (saved to `~/.config/mnpaper/gnome-preset`)
 - **Reload** (re-renders for the current monitor layout)
+
+Overlays set `reactive: false`, `can_focus: false`, and
+`Shell.util_set_hidden_from_pick(actor, true)` for click-through across GNOME
+Shell 45-49.
 
 ## Status
 

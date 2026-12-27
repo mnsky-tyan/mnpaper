@@ -544,6 +544,7 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenuItem *showItem;
 @property (nonatomic, strong) NSMenuItem *presetMenu;
+@property (nonatomic, strong) NSMenuItem *tuneMenu;
 @property (nonatomic, strong) NSMenuItem *shareItem;
 @property (nonatomic, strong) NSMenuItem *coverItem;
 @property (nonatomic, strong) NSMenuItem *autostartItem;
@@ -728,8 +729,8 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     self.autostartItem.state = g_s.autostart ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *it in self.presetMenu.submenu.itemArray)
         it.state = (it.tag == activePreset) ? NSControlStateValueOn : NSControlStateValueOff;
-    for (NSMenuItem *top in self.statusItem.menu.itemArray) {
-        if (!top.submenu || top == self.presetMenu) continue;
+    for (NSMenuItem *top in self.tuneMenu.submenu.itemArray) {
+        if (!top.submenu) continue;
         int cur = -1;
         switch (top.tag) {
         case 1: cur = g_s.intensity; break;
@@ -845,19 +846,22 @@ static const int TENS_STEPS[10] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
     }
     self.presetMenu.submenu = psub;
     [menu addItem:self.presetMenu];
+    self.tuneMenu = [[NSMenuItem alloc] initWithTitle:@"Tune" action:nil keyEquivalent:@""];
+    NSMenu *tsub = [[NSMenu alloc] initWithTitle:@"Tune"];
+    [tsub addItem:[self makeSubmenu:@"Strength" tag:1 labels:STRENGTH_NAMES values:STRENGTH_STEPS count:4 action:@selector(onPickIntensity:)]];
+    [tsub addItem:[self makeSubmenu:@"Warmth" tag:2 labels:WARMTH_NAMES values:WARMTH_STEPS count:4 action:@selector(onPickWarmth:)]];
+    [tsub addItem:[self makeSubmenu:@"Grain" tag:3 labels:NULL values:GRAIN_STEPS count:10 action:@selector(onPickGrain:)]];
+    [tsub addItem:[self makeSubmenu:@"Fibre" tag:4 labels:NULL values:TENS_STEPS count:10 action:@selector(onPickFibre:)]];
+    [tsub addItem:[self makeSubmenu:@"Blotch" tag:5 labels:NULL values:TENS_STEPS count:10 action:@selector(onPickBlotch:)]];
+    self.tuneMenu.submenu = tsub;
+    [menu addItem:self.tuneMenu];
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItem:[self makeSubmenu:@"Strength" tag:1 labels:STRENGTH_NAMES values:STRENGTH_STEPS count:4 action:@selector(onPickIntensity:)]];
-    [menu addItem:[self makeSubmenu:@"Warmth" tag:2 labels:WARMTH_NAMES values:WARMTH_STEPS count:4 action:@selector(onPickWarmth:)]];
-    [menu addItem:[self makeSubmenu:@"Grain" tag:3 labels:NULL values:GRAIN_STEPS count:10 action:@selector(onPickGrain:)]];
-    [menu addItem:[self makeSubmenu:@"Fibre" tag:4 labels:NULL values:TENS_STEPS count:10 action:@selector(onPickFibre:)]];
-    [menu addItem:[self makeSubmenu:@"Blotch" tag:5 labels:NULL values:TENS_STEPS count:10 action:@selector(onPickBlotch:)]];
-    [menu addItem:[NSMenuItem separatorItem]];
-    self.shareItem = [[NSMenuItem alloc] initWithTitle:@"Visible in screenshots" action:@selector(onToggleShare:) keyEquivalent:@""];
-    self.shareItem.target = self;
-    [menu addItem:self.shareItem];
     self.coverItem = [[NSMenuItem alloc] initWithTitle:@"Cover menu bar and Dock" action:@selector(onToggleCover:) keyEquivalent:@""];
     self.coverItem.target = self;
     [menu addItem:self.coverItem];
+    self.shareItem = [[NSMenuItem alloc] initWithTitle:@"Visible in screenshots" action:@selector(onToggleShare:) keyEquivalent:@""];
+    self.shareItem.target = self;
+    [menu addItem:self.shareItem];
     self.autostartItem = [[NSMenuItem alloc] initWithTitle:@"Start at login" action:@selector(onToggleAutostart:) keyEquivalent:@""];
     self.autostartItem.target = self;
     [menu addItem:self.autostartItem];
