@@ -68,8 +68,14 @@ jobs:
           set -euo pipefail
           ver="${GITHUB_REF_NAME#v}"
           pin=$(sha256sum release/mnPaper.exe | awk '{print $1}')
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          author_name=$(git log -1 --format='%an' "$GITHUB_SHA")
+          author_email=$(git log -1 --format='%ae' "$GITHUB_SHA")
+          if [ -z "$author_name" ] || [ -z "$author_email" ] || echo "$author_email" | grep -qi "bot"; then
+            echo "::error::refusing to commit version.txt as bot/empty author ($author_name <$author_email>)"
+            exit 1
+          fi
+          git config user.name "$author_name"
+          git config user.email "$author_email"
           printf '%s\n%s\n' "$ver" "$pin" > version.txt
           if ! git diff --quiet version.txt; then
             git add version.txt
