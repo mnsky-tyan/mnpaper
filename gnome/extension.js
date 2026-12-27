@@ -1,4 +1,4 @@
-// mnPaper GNOME Shell extension (45-49, ESM).
+// mnPaper GNOME Shell extension (45-50, ESM).
 // Renders click-through procedural paper overlays one-shot using the shared
 // pure-C `mnpaper --dump-rgba` binary so there is zero background daemon and
 // identical pixel math to Windows, KWin/Sway Wayland, and macOS.
@@ -154,7 +154,9 @@ export default class MnPaperExtension extends Extension {
 
     _clearOverlays() {
         for (const actor of this._overlays) {
-            Main.layoutManager.removeChrome(actor);
+            const parent = actor.get_parent();
+            if (parent)
+                parent.remove_child(actor);
             actor.destroy();
         }
         this._overlays = [];
@@ -216,6 +218,7 @@ export default class MnPaperExtension extends Extension {
                         const [ok, data] = file.load_contents(null);
                         GLib.unlink(outPath);
                         if (!ok || data.length !== w * h * 4) {
+                            console.warn(`[mnpaper] unexpected buffer (ok=${ok}, len=${data?.length}, want=${w * h * 4})`);
                             resolve(null);
                             return;
                         }
@@ -226,15 +229,26 @@ export default class MnPaperExtension extends Extension {
                         resolve(null);
                         return;
                     }
-                    const img = new Clutter.Image();
-                    const ok = img.set_bytes(
-                        bytes,
-                        Cogl.PixelFormat.BGRA_8888_PRE,
-                        w,
-                        h,
-                        w * 4
-                    );
-                    if (!ok) {
+                    const img = St.ImageContent?.new_with_preferred_size
+                        ? St.ImageContent.new_with_preferred_size(w, h)
+                        : new Clutter.Image();
+                    const stageCtx = global.stage?.context ?? global.stage?.get_context?.();
+                    const coglCtx = stageCtx?.get_backend?.()?.get_cogl_context?.() ?? null;
+                    const gbytes = GLib.Bytes.new(bytes);
+                    let setOk = true;
+                    try {
+                        const res = (img.set_bytes.length >= 6 && coglCtx)
+                            ? img.set_bytes(coglCtx, gbytes, Cogl.PixelFormat.BGRA_8888_PRE, w, h, w * 4)
+                            : img.set_bytes(gbytes, Cogl.PixelFormat.BGRA_8888_PRE, w, h, w * 4);
+                        if (res === false) {
+                            console.warn(`[mnpaper] set_bytes returned false (arity=${img.set_bytes.length}, hasCtx=${Boolean(coglCtx)})`);
+                            setOk = false;
+                        }
+                    } catch (e) {
+                        console.warn(`[mnpaper] set_bytes failed (arity=${img.set_bytes.length}, hasCtx=${Boolean(coglCtx)}): ${e}`);
+                        setOk = false;
+                    }
+                    if (!setOk) {
                         resolve(null);
                         return;
                     }
@@ -266,12 +280,12 @@ export default class MnPaperExtension extends Extension {
             for (const actor of actors) {
                 if (!actor)
                     continue;
-                Main.layoutManager.addChrome(actor, {
-                    affectsInputRegion: false,
-                    trackFullscreen: true,
-                });
+                Main.layoutManager.uiGroup.add_child(actor);
                 this._overlays.push(actor);
+                console.log(`[mnpaper] overlay active ${actor.width}x${actor.height} preset=${this._preset}`);
             }
+        }).catch((e) => {
+            console.warn(`[mnpaper] rebuild failed: ${e}`);
         });
     }
 }

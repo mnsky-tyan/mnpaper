@@ -1,6 +1,6 @@
 # mnPaper for GNOME Shell (beta)
 
-Minimalist GNOME Shell extension (45-49) that renders click-through paper
+Minimalist GNOME Shell extension (45-50) that renders click-through paper
 overlays using the shared pure-C `mnpaper --dump-rgba` binary. There is no
 background daemon and no duplicated noise engine in JavaScript.
 
@@ -20,10 +20,15 @@ Top-bar panel menu only (no separate settings window):
 
 Overlays set `reactive: false`, `can_focus: false`, and
 `Shell.util_set_hidden_from_pick(actor, true)` for click-through across GNOME
-Shell 45-49.
+Shell 45-50.
 
 ## Status
 
-Verified headlessly by syntax validation and C `--dump-rgba` byte-parity tests.
-Live testing on a GNOME Shell 45-49 session has not been run yet (developed on
-KDE Plasma/KWin).
+Verified in headless Wayland CI on GitHub Actions (`GNOME Shell 50.1`,
+`mutter 50.1`): extension loads `ACTIVE`, spawns `mnpaper --dump-rgba`,
+uploads the `1280x720` buffer via `St.ImageContent`, logs
+`[mnpaper] overlay active 1280x720 preset=subtle` with no JS errors, and
+disables cleanly (`INACTIVE`). Screenshot capture via
+`org.gnome.Shell.Screenshot` returns `AccessDenied` in headless mode, so live
+interactive desktop visuals and pointer-picking remain untested on a real
+GNOME session (developed on KDE Plasma/KWin).
