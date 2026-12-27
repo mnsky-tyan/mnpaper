@@ -46,6 +46,8 @@ enum {
     ID_BLOTCH_BASE = 140,       /* + index 0..9 -> 141..150 */
     ID_PRESET = 13,
     ID_PRESET_BASE = 160,       /* + index 0..N-1 -> 161.. */
+    ID_TUNE = 14,
+    ID_COVER = 15,
 };
 
 /* Work bound for one D-Bus call.  This menu has 50 items (12 root rows plus
@@ -201,8 +203,9 @@ static int RadioRow(int32_t id, int *row, int *cur, int *step,
 
 static int MenuChildCount(int id) {
     switch (id) {
-    case ID_ROOT: return 13;
+    case ID_ROOT: return 9;
     case ID_PRESET: return PresetCount();
+    case ID_TUNE: return 5;
     case ID_STRENGTH: return 4;
     case ID_WARMTH: return 4;
     case ID_GRAIN: return TEX_STEPS;
@@ -214,11 +217,15 @@ static int MenuChildCount(int id) {
 static int MenuChild(int id, int idx) {
     switch (id) {
     case ID_ROOT: {
-        static const int root[13] = { ID_SHOW, ID_PRESET, ID_SEP1, ID_STRENGTH, ID_WARMTH,
-                                      ID_GRAIN, ID_FIBRE, ID_BLOTCH,
-                                      ID_SEP2, ID_AUTOSTART, ID_EDITCFG,
-                                      ID_SEP3, ID_QUIT };
+        static const int root[9] = { ID_SHOW, ID_PRESET, ID_TUNE,
+                                     ID_SEP1, ID_COVER, ID_AUTOSTART,
+                                     ID_EDITCFG, ID_SEP2, ID_QUIT };
         return root[idx];
+    }
+    case ID_TUNE: {
+        static const int tune[5] = { ID_STRENGTH, ID_WARMTH, ID_GRAIN,
+                                     ID_FIBRE, ID_BLOTCH };
+        return tune[idx];
     }
     case ID_PRESET: return ID_PRESET_BASE + 1 + idx;
     case ID_STRENGTH: return ID_STRENGTH_BASE + 1 + idx;
@@ -231,22 +238,27 @@ static int MenuChild(int id, int idx) {
 }
 
 static int MenuIsSeparator(int id) {
-    return id == ID_SEP1 || id == ID_SEP2 || id == ID_SEP3;
+    return id == ID_SEP1 || id == ID_SEP2;
+}
+
+/* Recursive lookup so 3-level menus (root -> Tune -> knob -> rows) validate
+ * identically to GetLayout. */
+static int MenuTreeHas(int node, int32_t target) {
+    int i, n;
+    if (node == target) return 1;
+    n = MenuChildCount(node);
+    for (i = 0; i < n; i++) {
+        int ch = MenuChild(node, i);
+        if (ch >= 0 && MenuTreeHas(ch, target)) return 1;
+    }
+    return 0;
 }
 
 /* The model above is the only authority on which ids exist: every method that
  * takes an id must agree with it, or the tray publishes items that no layout
  * ever contained. */
 static int MenuIdValid(int32_t id) {
-    int i, j;
-    if (id == ID_ROOT) return 1;
-    for (i = 0; i < MenuChildCount(ID_ROOT); i++) {
-        int sub = MenuChild(ID_ROOT, i);
-        if (sub == id) return 1;
-        for (j = 0; j < MenuChildCount(sub); j++)
-            if (MenuChild(sub, j) == id) return 1;
-    }
-    return 0;
+    return MenuTreeHas(ID_ROOT, id);
 }
 
 /* sd_bus_message_append returns 0 on success; PropAppend reports 1 appended. */
@@ -265,11 +277,13 @@ static int PropAppend(sd_bus_message *m, int32_t id, const char *key) {
         switch (id) {
         case ID_SHOW: label = "Show paper"; break;
         case ID_PRESET: label = "Presets"; break;
+        case ID_TUNE: label = "Tune"; break;
         case ID_STRENGTH: label = "Strength"; break;
         case ID_WARMTH: label = "Warmth"; break;
         case ID_GRAIN: label = "Grain"; break;
         case ID_FIBRE: label = "Fibre"; break;
         case ID_BLOTCH: label = "Blotch"; break;
+        case ID_COVER: label = "Cover panel"; break;
         case ID_AUTOSTART: label = "Start at login"; break;
         case ID_EDITCFG: label = "Edit settings file..."; break;
         case ID_QUIT: label = "Quit"; break;
@@ -293,7 +307,7 @@ static int PropAppend(sd_bus_message *m, int32_t id, const char *key) {
         int row, cur, step;
         const char *name;
         void (*set)(int);
-        if (id == ID_SHOW || id == ID_AUTOSTART) t = "checkmark";
+        if (id == ID_SHOW || id == ID_COVER || id == ID_AUTOSTART) t = "checkmark";
         else if (RadioRow(id, &row, &cur, &step, &name, &set)) t = "radio";
         if (!t) return 0;
         return Appended(sd_bus_message_append(m, "{sv}", "toggle-type", "s", t));
@@ -303,6 +317,7 @@ static int PropAppend(sd_bus_message *m, int32_t id, const char *key) {
         const char *name;
         void (*set)(int);
         if (id == ID_SHOW) on = cb->query_master() ? 1 : 0;
+        else if (id == ID_COVER) on = (cb->query_cover && cb->query_cover()) ? 1 : 0;
         else if (id == ID_AUTOSTART) on = cb->query_autostart() ? 1 : 0;
         else if (RadioRow(id, &row, &cur, &step, &name, &set) && cur >= 0)
             on = (cur == row);
@@ -479,6 +494,7 @@ static int MenuActivate(int32_t id, const char *event) {
     if (strcmp(event, "clicked")) return 1;
     switch (id) {
     case ID_SHOW: cb->toggle_show(); break;
+    case ID_COVER: if (cb->toggle_cover) cb->toggle_cover(); break;
     case ID_AUTOSTART: cb->toggle_autostart(); break;
     case ID_EDITCFG: cb->edit_settings(); break;
     case ID_QUIT: cb->quit(); break;
@@ -978,6 +994,8 @@ void tray_state_changed(void) {
         r = sd_bus_message_open_container(sig, SD_BUS_TYPE_ARRAY, "(ia{sv})");
         if (r >= 0)
             r = AppendToggle(sig, ID_SHOW, cb->query_master() ? 1 : 0);
+        if (r >= 0)
+            r = AppendToggle(sig, ID_COVER, (cb->query_cover && cb->query_cover()) ? 1 : 0);
         if (r >= 0)
             r = AppendToggle(sig, ID_AUTOSTART, cb->query_autostart() ? 1 : 0);
         for (i = 0; r >= 0 && i < (int)(sizeof roots / sizeof roots[0]); i++) {

@@ -7,6 +7,7 @@ import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -33,10 +34,39 @@ function findBinary() {
     return null;
 }
 
+function presetFilePath() {
+    const base = GLib.get_user_config_dir();
+    return GLib.build_filenamev([base, 'mnpaper', 'gnome-preset']);
+}
+
+function loadSavedPreset() {
+    try {
+        const [ok, data] = GLib.file_get_contents(presetFilePath());
+        if (ok) {
+            const id = new TextDecoder().decode(data).trim();
+            if (PRESETS.some(([pid]) => pid === id))
+                return id;
+        }
+    } catch (_e) {
+        // missing file is normal on first run
+    }
+    return 'subtle';
+}
+
+function savePreset(id) {
+    try {
+        const path = presetFilePath();
+        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
+        GLib.file_set_contents(path, `${id}\n`);
+    } catch (e) {
+        console.warn(`[mnpaper] failed saving preset: ${e}`);
+    }
+}
+
 export default class MnPaperExtension extends Extension {
     enable() {
         this._enabled = true;
-        this._preset = 'subtle';
+        this._preset = loadSavedPreset();
         this._overlays = [];
         this._renderSeq = 0;
         this._procs = new Set();
@@ -65,6 +95,7 @@ export default class MnPaperExtension extends Extension {
                 : PopupMenu.Ornament.NONE);
             item.connect('activate', () => {
                 this._preset = id;
+                savePreset(id);
                 this._syncPresetOrnaments();
                 if (this._enabled)
                     this._rebuild();
@@ -209,6 +240,7 @@ export default class MnPaperExtension extends Extension {
                     }
                     const actor = new St.Widget({
                         reactive: false,
+                        can_focus: false,
                         x: mon.x,
                         y: mon.y,
                         width: w,
@@ -216,6 +248,7 @@ export default class MnPaperExtension extends Extension {
                         content: img,
                         visible: this._enabled,
                     });
+                    Shell.util_set_hidden_from_pick(actor, true);
                     resolve(actor);
                 });
             }));

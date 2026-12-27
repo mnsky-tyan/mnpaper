@@ -6,13 +6,10 @@
  *   - left-click toggles the paper (Activate)
  *   - right-click opens the menu:
  *       Show paper            [checkmark, reflects master]
+ *       Presets >             Curated texture presets           (radios)
+ *       Tune >                Strength, Warmth, Grain, Fibre, Blotch
  *       ---------------------
- *       Strength >            Subtle / Soft / Medium / Strong   (radios)
- *       Warmth >              Cool / Neutral / Warm / Aged      (radios)
- *       Grain >               2 .. 12                           (radios)
- *       Fibre >               0 .. 100 in tens                 (radios)
- *       Blotch >              0 .. 100 in tens                 (radios)
- *       ---------------------
+ *       Cover panel           [checkmark, reflects tbmode]
  *       Start at login        [checkmark, reflects autostart]
  *       Edit settings file...
  *       ---------------------
@@ -36,6 +33,7 @@ struct TRAYCB {
     void (*set_fibre)(int v);        /* Fibre radio (0..100)               */
     void (*set_blotch)(int v);       /* Blotch radio (0..100)              */
     void (*toggle_autostart)(void);  /* Start at login                     */
+    void (*toggle_cover)(void);      /* Cover panel (tbmode)               */
     void (*edit_settings)(void);     /* Edit settings file...              */
     void (*quit)(void);              /* Quit                               */
     int  (*query_master)(void);      /* current state, for menu checkmarks */
@@ -47,6 +45,7 @@ struct TRAYCB {
     int  (*query_grain)(void);
     int  (*query_fibre)(void);
     int  (*query_blotch)(void);
+    int  (*query_cover)(void);
     int  (*query_autostart)(void);
 };
 
