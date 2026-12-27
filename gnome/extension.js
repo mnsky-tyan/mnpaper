@@ -271,6 +271,7 @@ export default class MnPaperExtension extends Extension {
                     trackFullscreen: true,
                 });
                 this._overlays.push(actor);
+                console.log(`[mnpaper] overlay active ${actor.width}x${actor.height} preset=${this._preset}`);
             }
         });
     }
