@@ -13,5 +13,5 @@
  */
 #define MNVER_MAJOR 2
 #define MNVER_MINOR 8
-#define MNVER_PATCH 1
-#define MNVER_STR   "2.8.1"
+#define MNVER_PATCH 2
+#define MNVER_STR   "2.8.2"

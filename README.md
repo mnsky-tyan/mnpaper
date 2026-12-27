@@ -99,23 +99,28 @@ All three platforms compile the same pure-C core ([paper_core.h](paper_core.h),
 326 lines) with zero external runtime frameworks or texture assets. Each port
 uploads premultiplied BGRA bytes directly into its native compositor surface:
 
-- **Windows** (`mnPaper.c`): Win32 layered overlay strips (GDI) plus optional
-  live D3D11/DXGI e-ink mode (4 KB integer/Bayer lookup table).
+- **Windows** (`mnPaper.c`): Win32 layered overlay strips (GDI, HiDPI-scaled via
+  `GetDpiForMonitor` to match Linux/macOS grain size), unified `Presets >` /
+  `Tune >` tray menu, plus optional live D3D11/DXGI e-ink mode (4 KB
+  integer/Bayer lookup table).
 - **Linux** (`linux/`): Wayland `zwlr_layer_shell_v1` + `wp_fractional_scale_v1`
   + triple-buffer `wl_shm` swap (with a `1x1` transparent `wp_viewport` hide
-  buffer, ~33% less shared memory) + minimalist sd-bus tray.
+  buffer, ~33% less shared memory) + minimalist sd-bus tray (`Presets >`,
+  `Tune >`, `Cover panel`).
 - **macOS** (`macos/`): AppKit accessory menu-bar app (no dedicated settings
-  window), `NSWindowSharingNone` / `NSWindowSharingReadOnly` capture exclusion,
+  window; `Presets >`, `Tune >`, `Cover menu bar and Dock`),
+  `NSWindowSharingNone` / `NSWindowSharingReadOnly` capture exclusion,
   `LaunchAgent` login autostart, and global `Ctrl+Option+P` hotkey (Carbon, no
   Accessibility permission prompt).
 - **GNOME Shell** (`gnome/`, beta): minimalist GJS extension (45-49) that calls
-  `mnpaper --dump-rgba` one-shot with no background daemon.
+  `mnpaper --dump-rgba` one-shot with no background daemon, persists the chosen
+  preset, and marks the overlay hidden from actor picking.
 
-Measured `v2.7.31` release sizes:
+Measured `v2.8.1` release sizes (and live Linux memory):
 
-- `mnPaper.exe`: 293,888 bytes (287 KiB)
-- `mnpaper-2.7.31` (Linux Wayland): 206,808 bytes (202 KiB); ~10.6 MiB RSS idle on KWin (`59.3 MiB` `wl_shm` backing in `v2.7.31`; `~39.6 MiB` after the `1x1` hide buffer)
-- `mnPaper-2.7.31-macos-universal.zip`: 96,702 bytes (94 KiB), universal `x86_64` + `arm64`
+- `mnPaper.exe`: 298,496 bytes (291 KiB)
+- `mnpaper-2.8.1` (Linux Wayland): 215,224 bytes (210 KiB); `39.6 MiB` `wl_shm` backing on 2880x1800 (`41,472,004` B, down from `59.3 MiB` in `v2.7.31`)
+- `mnPaper-2.8.1-macos-universal.zip`: 106,454 bytes (104 KiB), universal `x86_64` + `arm64`
 
 GitHub Actions builds and tests all three OSes on every PR and `v*` tag:
 MSVC + 9 Windows regression suites, Linux Wayland core/tray suites,
