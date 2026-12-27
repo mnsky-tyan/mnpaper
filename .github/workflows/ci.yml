@@ -417,11 +417,8 @@ jobs:
 
           dbus-run-session -- bash -c '
             set -euo pipefail
-            gsettings set org.gnome.shell enabled-extensions "[\x27mnpaper@mnsky\x27]" || true
+            gsettings set org.gnome.shell enabled-extensions "['"'"'mnpaper@mnsky'"'"']" || true
             ARGS="--headless --wayland --virtual-monitor 1280x720"
-            if gnome-shell --help 2>&1 | grep -q -- "--unsafe-mode"; then
-              ARGS="$ARGS --unsafe-mode"
-            fi
             echo "Launching: gnome-shell $ARGS"
             gnome-shell $ARGS >"$WORK/gnome.log" 2>&1 &
             SPID=$!
@@ -450,7 +447,7 @@ jobs:
 
             sleep 2
             gnome-extensions enable mnpaper@mnsky || true
-            sleep 4
+            sleep 5
             INFO="$(gnome-extensions info mnpaper@mnsky 2>&1 || true)"
             echo "=== gnome-extensions info ==="
             echo "$INFO"
@@ -461,16 +458,25 @@ jobs:
               --dest org.gnome.Shell.Screenshot \
               --object-path /org/gnome/Shell/Screenshot \
               --method org.gnome.Shell.Screenshot.Screenshot \
-              false false "$WORK/gnome-shot.png" 2>&1 || echo "Screenshot call did not succeed (non-fatal)"
+              false false "$WORK/gnome-shot.png" 2>&1 || echo "Screenshot call restricted (non-fatal)"
 
             if ! echo "$INFO" | grep -qE "State: (ACTIVE|ENABLED)"; then
               echo "FAIL: extension is not ACTIVE/ENABLED"
               exit 1
             fi
-            if grep -iE "mnpaper@mnsky.*(error|exception)|JS ERROR.*mnpaper|\\[mnpaper\\].*fail" "$WORK/gnome.log"; then
+            if grep -iE "mnpaper@mnsky.*(error|exception)|JS ERROR.*(mnpaper|Clutter\.Image|Cogl)|\\[mnpaper\\].*(fail|not found)" "$WORK/gnome.log"; then
               echo "FAIL: extension logged an error"
               exit 1
             fi
+            if ! grep -q "\[mnpaper\] overlay active 1280x720" "$WORK/gnome.log"; then
+              echo "FAIL: overlay never became active (check gnome.log above)"
+              exit 1
+            fi
+            echo "=== Testing clean disable ==="
+            gnome-extensions disable mnpaper@mnsky
+            sleep 1
+            gnome-extensions info mnpaper@mnsky | tee "$WORK/disable-info.txt"
+            grep -qE "State: (INACTIVE|DISABLED|INITIALIZED)" "$WORK/disable-info.txt"
           '
 
       - name: Upload GNOME CI log and screenshot
