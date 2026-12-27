@@ -1534,6 +1534,11 @@ static void MenuSetGrain(int v)       { g_s.grain = v; ApplySettings(1); }
 static void MenuSetFibre(int v)       { g_s.fibre = v; ApplySettings(1); }
 static void MenuSetBlotch(int v)      { g_s.blotch = v; ApplySettings(1); }
 static void MenuToggleAutostart(void) { g_s.autostart = !g_s.autostart; ApplySettings(1); }
+static void MenuToggleCover(void)     {
+    g_s.tbmode = (g_s.tbmode == TB_COVER) ? TB_NOT_COVER : TB_COVER;
+    ApplySettings(1);
+}
+static int MenuQueryCover(void)         { return g_s.tbmode == TB_COVER; }
 static void MenuQuit(void)            { g_quit = 1; }
 static void MenuEditConfig(void) {
     const char *path = ConfigPath();
@@ -1569,11 +1574,11 @@ static int MenuQueryAutostart(void)   { return g_s.autostart; }
 
 static const struct TRAYCB g_traycb = {
     MenuToggleShow, MenuApplyPreset, MenuSetIntensity, MenuSetWarmth,
-    MenuSetGrain, MenuSetFibre, MenuSetBlotch, MenuToggleAutostart,
+    MenuSetGrain, MenuSetFibre, MenuSetBlotch, MenuToggleAutostart, MenuToggleCover,
     MenuEditConfig, MenuQuit,
     MenuQueryMaster, MenuQueryPreset, MenuQueryPresetCount, MenuQueryPresetLabel,
     MenuQueryIntensity, MenuQueryWarmth,
-    MenuQueryGrain, MenuQueryFibre, MenuQueryBlotch, MenuQueryAutostart,
+    MenuQueryGrain, MenuQueryFibre, MenuQueryBlotch, MenuQueryCover, MenuQueryAutostart,
 };
 
 /* --------------------------------------------------------------- ipc ------- */
