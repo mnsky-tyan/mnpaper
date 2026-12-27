@@ -226,14 +226,14 @@ export default class MnPaperExtension extends Extension {
                         resolve(null);
                         return;
                     }
-                    const img = new Clutter.Image();
-                    const ok = img.set_bytes(
-                        bytes,
-                        Cogl.PixelFormat.BGRA_8888_PRE,
-                        w,
-                        h,
-                        w * 4
-                    );
+                    const img = St.ImageContent?.new_with_preferred_size
+                        ? St.ImageContent.new_with_preferred_size(w, h)
+                        : new Clutter.Image();
+                    const coglCtx = global.stage?.context?.get_backend?.()?.get_cogl_context?.();
+                    const gbytes = GLib.Bytes.new(bytes);
+                    const ok = (img.set_bytes.length >= 6 && coglCtx)
+                        ? img.set_bytes(coglCtx, gbytes, Cogl.PixelFormat.BGRA_8888_PRE, w, h, w * 4)
+                        : img.set_bytes(gbytes, Cogl.PixelFormat.BGRA_8888_PRE, w, h, w * 4);
                     if (!ok) {
                         resolve(null);
                         return;

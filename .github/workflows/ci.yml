@@ -464,7 +464,7 @@ jobs:
               echo "FAIL: extension is not ACTIVE/ENABLED"
               exit 1
             fi
-            if grep -iE "mnpaper@mnsky.*(error|exception)|JS ERROR.*(mnpaper|Clutter\.Image|Cogl)|\\[mnpaper\\].*(fail|not found)" "$WORK/gnome.log"; then
+            if grep -iE "Gjs-CRITICAL|JS ERROR|mnpaper@mnsky.*(error|exception)|\\[mnpaper\\].*(fail|not found)" "$WORK/gnome.log"; then
               echo "FAIL: extension logged an error"
               exit 1
             fi
