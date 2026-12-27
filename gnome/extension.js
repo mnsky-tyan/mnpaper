@@ -154,7 +154,9 @@ export default class MnPaperExtension extends Extension {
 
     _clearOverlays() {
         for (const actor of this._overlays) {
-            Main.layoutManager.removeChrome(actor);
+            const parent = actor.get_parent();
+            if (parent)
+                parent.remove_child(actor);
             actor.destroy();
         }
         this._overlays = [];
@@ -278,10 +280,7 @@ export default class MnPaperExtension extends Extension {
             for (const actor of actors) {
                 if (!actor)
                     continue;
-                Main.layoutManager.addChrome(actor, {
-                    affectsInputRegion: false,
-                    trackFullscreen: true,
-                });
+                Main.layoutManager.uiGroup.add_child(actor);
                 this._overlays.push(actor);
                 console.log(`[mnpaper] overlay active ${actor.width}x${actor.height} preset=${this._preset}`);
             }
