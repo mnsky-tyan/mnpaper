@@ -40,6 +40,7 @@
 #pragma comment(lib, "bcrypt.lib")
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <shellscalingapi.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -75,6 +76,10 @@
 #define IDM_SHARE       9020
 #define IDM_TBMODE      9023      /* + index: cover / not cover */
 #define IDM_PRESET      9030      /* + index: 0..PAPER_PRESET_COUNT-1 */
+#define IDM_WARMTH      9040      /* + index: 10/45/75/95 */
+#define IDM_GRAIN       9050      /* + index: 2..12 */
+#define IDM_FIBRE       9070      /* + index: 0..100 by 10 */
+#define IDM_BLOTCH      9090      /* + index: 0..100 by 10 */
 #define IDM_AUTOSTART   9005
 #define IDM_AUTOUPD     9021
 #define IDM_EXIT        9006
@@ -482,10 +487,20 @@ static void ExpandPaperRow(unsigned char *dst, const unsigned char *grid, int w)
 /* Same cancel contract as BuildPaperFull: epoch == NULL means uncancellable
  * (the show path, which must finish even though RepaintAll has parked the
  * stop flag at 1 while it shows the strips). */
-static int BuildPaperPreview(unsigned char *px, int w, int h, const SETTINGS *sp,
-                             volatile LONG *epoch, LONG expected) {
+static float MonitorFs(HMONITOR mon) {
+    UINT dx = 96, dy = 96;
+    if (!mon) return 1.f;
+    if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0)
+        return (float)dx / 96.f;
+    return 1.f;
+}
+
+static int BuildPaperPreviewScaled(unsigned char *px, int w, int h, float fs,
+                                   const SETTINGS *sp,
+                                   volatile LONG *epoch, LONG expected) {
     int step = PAPER_PREVIEW_STEP;
-    PAPERPARAMS p = PaperParams(w, (float)step, sp);
+    float pfs = fs > 0.f ? fs : 1.f;
+    PAPERPARAMS p = PaperParams((int)((float)w / pfs + 0.5f), (float)step * pfs, sp);
     int gw = (w + step - 1) / step + 1, gh = (h + step - 1) / step + 1;
     unsigned char *grid = (unsigned char *)malloc((size_t)gw * gh * 4);
     unsigned char *rows = (unsigned char *)malloc((size_t)w * 8);
@@ -532,13 +547,18 @@ cancelled:
     return 0;
 }
 
+static int BuildPaperPreview(unsigned char *px, int w, int h, const SETTINGS *sp,
+                             volatile LONG *epoch, LONG expected) {
+    return BuildPaperPreviewScaled(px, w, h, 1.f, sp, epoch, expected);
+}
+
 static void BuildPaperInto(unsigned char *px, int w, int h, const SETTINGS *sp) {
     BuildPaperFull(px, w, h, 1.f, sp, NULL, 0);
 }
 
 
 static void BuildPaper(OVL *ov) {
-    BuildPaperInto((unsigned char *)ov->bits, ov->w, ov->h, &g_s);
+    BuildPaperFull((unsigned char *)ov->bits, ov->w, ov->h, MonitorFs(ov->mon), &g_s, NULL, 0);
 }
 
 /* mirror one setting into one checkbox; no-op when there is no live control */
@@ -564,7 +584,8 @@ static void SetChk(HWND ctl, int on) {
  * epoch = NULL is the same "must complete" contract BuildPaperInto has. */
 static void SeedPaperPreview(OVL *ov) {
     if (!ov->bits || ov->w <= 0 || ov->h <= 0) return;
-    if (!BuildPaperPreview((unsigned char *)ov->bits, ov->w, ov->h, &g_s, NULL, 0))
+    if (!BuildPaperPreviewScaled((unsigned char *)ov->bits, ov->w, ov->h,
+                                 MonitorFs(ov->mon), &g_s, NULL, 0))
         BuildPaperInto((unsigned char *)ov->bits, ov->w, ov->h, &g_s);
 }
 
@@ -1025,6 +1046,7 @@ static void Housekeeping(void) {
 
 typedef struct {
     int idx, w, h, preview, pending;
+    float fs;
     unsigned gen;
     LONG epoch;
     DWORD queued;
@@ -1074,9 +1096,9 @@ static DWORD WINAPI PaperWorker(LPVOID unused) {
         d->px = (unsigned char *)malloc((size_t)job.w * job.h * 4);
         if (!d->px) { free(d); continue; }
         began = GetTickCount();
-        built = job.preview ? BuildPaperPreview(d->px, job.w, job.h, &job.s,
-                                                &g_pepoch[job.idx], job.epoch)
-                            : BuildPaperFull(d->px, job.w, job.h, 1.f, &job.s,
+        built = job.preview ? BuildPaperPreviewScaled(d->px, job.w, job.h, job.fs, &job.s,
+                                                      &g_pepoch[job.idx], job.epoch)
+                            : BuildPaperFull(d->px, job.w, job.h, job.fs, &job.s,
                                              &g_pepoch[job.idx], job.epoch);
         if (!built || InterlockedCompareExchange(&g_stop_thread, 0, 0)) {
             FreePaperDone(d);
@@ -1135,6 +1157,7 @@ static void QueuePaper(int preview) {
         PAPERJOB *job = &g_pjob[i];
         if (!g_ov[i].hwnd) continue;
         job->idx = i; job->w = g_ov[i].w; job->h = g_ov[i].h;
+        job->fs = MonitorFs(g_ov[i].mon);
         job->s = g_s; job->gen = g_pgen; job->preview = preview;
         job->epoch = InterlockedIncrement(&g_pepoch[i]);
         job->queued = GetTickCount(); job->pending = 1;
@@ -3606,12 +3629,31 @@ static void ActivateMode(int mode) {         /* also turns master on */
 
 static const int STRENGTH_STEPS[4] = { 10, 20, 30, 40 };
 static const WCHAR *STRENGTH_NAMES[4] = { L"Subtle (10)", L"Soft (20)", L"Medium (30)", L"Strong (40)" };
+static const int   WARMTH_STEPS[4]    = { 10, 45, 75, 95 };
+static const WCHAR *WARMTH_NAMES[4]   = { L"Cool (10)", L"Neutral (45)", L"Warm (75)", L"Aged (95)" };
+static const int   GRAIN_STEPS[10]    = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 12 };
+static const int   TENS_STEPS[10]     = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 100 };
+
+static void ApplyTrayTexChange(const char *tag, int val) {
+    HWND dlg = LiveDlg();
+    if (dlg) DialogPushSettings(dlg);
+    SaveSettings();
+    if (g_s.master && g_s.mode == MODE_PAPER)
+        RequestPaper();
+    else if (g_s.master)
+        RepaintAll();
+    L("%s=%d", tag, val);
+}
 
 static void TrayMenu(void) {
     HMENU m = CreatePopupMenu();
     HMENU psub = CreatePopupMenu();
-    HMENU sub = CreatePopupMenu();
-    HMENU tbs = CreatePopupMenu();
+    HMENU tsub = CreatePopupMenu();
+    HMENU ssub = CreatePopupMenu();
+    HMENU wsub = CreatePopupMenu();
+    HMENU gsub = CreatePopupMenu();
+    HMENU fsub = CreatePopupMenu();
+    HMENU bsub = CreatePopupMenu();
     POINT pt;
     int i, curPreset = PaperMatchPreset(&g_s);
     for (i = 0; i < PAPER_PRESET_COUNT; i++) {
@@ -3621,40 +3663,54 @@ static void TrayMenu(void) {
         AppendMenuW(psub, MF_STRING | (curPreset == i ? MF_CHECKED : 0),
                     IDM_PRESET + i, wlabel);
     }
-    for (i = 0; i < 4; i++)
-        AppendMenuW(sub, MF_STRING | (g_s.intensity == STRENGTH_STEPS[i] ? MF_CHECKED : 0),
+    for (i = 0; i < 4; i++) {
+        AppendMenuW(ssub, MF_STRING | (g_s.intensity == STRENGTH_STEPS[i] ? MF_CHECKED : 0),
                     IDM_STRENGTH + i, STRENGTH_NAMES[i]);
-    AppendMenuW(m, MF_STRING | (g_s.master ? MF_CHECKED : 0), IDM_MASTER, L"Paper effect on");
+        AppendMenuW(wsub, MF_STRING | (g_s.warmth == WARMTH_STEPS[i] ? MF_CHECKED : 0),
+                    IDM_WARMTH + i, WARMTH_NAMES[i]);
+    }
+    for (i = 0; i < 10; i++) {
+        WCHAR num[16];
+        _snwprintf(num, 15, L"%d", GRAIN_STEPS[i]); num[15] = 0;
+        AppendMenuW(gsub, MF_STRING | (g_s.grain == GRAIN_STEPS[i] ? MF_CHECKED : 0),
+                    IDM_GRAIN + i, num);
+        _snwprintf(num, 15, L"%d", TENS_STEPS[i]); num[15] = 0;
+        AppendMenuW(fsub, MF_STRING | (g_s.fibre == TENS_STEPS[i] ? MF_CHECKED : 0),
+                    IDM_FIBRE + i, num);
+        AppendMenuW(bsub, MF_STRING | (g_s.blotch == TENS_STEPS[i] ? MF_CHECKED : 0),
+                    IDM_BLOTCH + i, num);
+    }
+    AppendMenuW(tsub, MF_POPUP, (UINT_PTR)ssub, L"Strength");
+    AppendMenuW(tsub, MF_POPUP, (UINT_PTR)wsub, L"Warmth");
+    AppendMenuW(tsub, MF_POPUP, (UINT_PTR)gsub, L"Grain");
+    AppendMenuW(tsub, MF_POPUP, (UINT_PTR)fsub, L"Fibre");
+    AppendMenuW(tsub, MF_POPUP, (UINT_PTR)bsub, L"Blotch");
+
+    AppendMenuW(m, MF_STRING | (g_s.master ? MF_CHECKED : 0), IDM_MASTER, L"Show paper");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)psub, L"Presets");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)tsub, L"Tune");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Strength");
-    AppendMenuW(m, MF_STRING | (g_s.mode == MODE_PAPER ? MF_CHECKED : 0), IDM_PAPER, L"Paper texture");
-    AppendMenuW(m, MF_STRING | (g_s.mode == MODE_EINK  ? MF_CHECKED : 0), IDM_EINK,  L"E-ink");
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | (g_s.tbmode == TB_COVER ? MF_CHECKED : 0),
+                g_s.tbmode == TB_COVER ? IDM_TBMODE + 1 : IDM_TBMODE, L"Cover taskbar");
     AppendMenuW(m, MF_STRING | (g_s.share ? MF_CHECKED : 0)
                      | (g_s.mode == MODE_EINK ? MF_GRAYED : 0), IDM_SHARE,
-                L"Texture in shares/screenshots");   /* e-ink always hides: match the dialog */
+                L"Visible in screenshots");   /* e-ink always hides: match the dialog */
+    AppendMenuW(m, MF_STRING | (g_s.mode == MODE_EINK ? MF_CHECKED : 0),
+                g_s.mode == MODE_EINK ? IDM_PAPER : IDM_EINK, L"E-ink mode");
     AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"Settings...");
-    AppendMenuW(m, MF_STRING | (g_s.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_STRING | (g_s.autoupd ? MF_CHECKED : 0), IDM_AUTOUPD,
                 L"Check for updates automatically");
-    for (i = 0; i < 2; i++) {
-        int checked = (i == 0 && g_s.tbmode == TB_COVER) || (i == 1 && g_s.tbmode != TB_COVER);
-        AppendMenuW(tbs, MF_STRING | (checked ? MF_CHECKED : 0),
-                    IDM_TBMODE + i, TB_MODE_NAMES[i]);
-    }
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)tbs, L"Taskbar");   /* cover / not cover */
+    AppendMenuW(m, MF_STRING | (g_s.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start at login");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Quit");
     GetCursorPos(&pt);
     SetForegroundWindow(g_host);
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_host, NULL);
     PostMessageW(g_host, WM_NULL, 0, 0);   /* KB135788: dismiss cleanly if the
                                             * foreground window changed */
-    DestroyMenu(psub);
-    DestroyMenu(sub);
-    DestroyMenu(tbs);
-    DestroyMenu(m);
+    DestroyMenu(ssub); DestroyMenu(wsub); DestroyMenu(gsub);
+    DestroyMenu(fsub); DestroyMenu(bsub); DestroyMenu(tsub);
+    DestroyMenu(psub); DestroyMenu(m);
 }
 
 /* one-shot self check on a live desktop: styles, click-through, taskbar, guard */
@@ -3786,16 +3842,30 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_STRENGTH + 0: case IDM_STRENGTH + 1:
         case IDM_STRENGTH + 2: case IDM_STRENGTH + 3:
             g_s.intensity = STRENGTH_STEPS[LOWORD(wp) - IDM_STRENGTH];
-            {
-                HWND dlg = LiveDlg();
-                if (dlg) DialogPushSettings(dlg);
-            }
-            SaveSettings();
-            if (g_s.master && g_s.mode == MODE_PAPER)
-                RequestPaper();
-            else if (g_s.master)
-                RepaintAll();   /* e-ink switch state; hidden needs nothing */
-            L("strength=%d", g_s.intensity);
+            ApplyTrayTexChange("strength", g_s.intensity);
+            break;
+        case IDM_WARMTH + 0: case IDM_WARMTH + 1:
+        case IDM_WARMTH + 2: case IDM_WARMTH + 3:
+            g_s.warmth = WARMTH_STEPS[LOWORD(wp) - IDM_WARMTH];
+            ApplyTrayTexChange("warmth", g_s.warmth);
+            break;
+        case IDM_GRAIN + 0: case IDM_GRAIN + 1: case IDM_GRAIN + 2: case IDM_GRAIN + 3:
+        case IDM_GRAIN + 4: case IDM_GRAIN + 5: case IDM_GRAIN + 6: case IDM_GRAIN + 7:
+        case IDM_GRAIN + 8: case IDM_GRAIN + 9:
+            g_s.grain = GRAIN_STEPS[LOWORD(wp) - IDM_GRAIN];
+            ApplyTrayTexChange("grain", g_s.grain);
+            break;
+        case IDM_FIBRE + 0: case IDM_FIBRE + 1: case IDM_FIBRE + 2: case IDM_FIBRE + 3:
+        case IDM_FIBRE + 4: case IDM_FIBRE + 5: case IDM_FIBRE + 6: case IDM_FIBRE + 7:
+        case IDM_FIBRE + 8: case IDM_FIBRE + 9:
+            g_s.fibre = TENS_STEPS[LOWORD(wp) - IDM_FIBRE];
+            ApplyTrayTexChange("fibre", g_s.fibre);
+            break;
+        case IDM_BLOTCH + 0: case IDM_BLOTCH + 1: case IDM_BLOTCH + 2: case IDM_BLOTCH + 3:
+        case IDM_BLOTCH + 4: case IDM_BLOTCH + 5: case IDM_BLOTCH + 6: case IDM_BLOTCH + 7:
+        case IDM_BLOTCH + 8: case IDM_BLOTCH + 9:
+            g_s.blotch = TENS_STEPS[LOWORD(wp) - IDM_BLOTCH];
+            ApplyTrayTexChange("blotch", g_s.blotch);
             break;
         case IDM_SHARE:
             ApplyBool(BB_SHARE, !*g_bprops[BB_SHARE].field);
